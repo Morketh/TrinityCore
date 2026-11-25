@@ -54,9 +54,15 @@ DatabaseWorkerPool<T>::DatabaseWorkerPool()
       _async_threads(0), _synch_threads(0)
 {
     WPFatal(mysql_thread_safe(), "Used MySQL library isn't thread-safe.");
+#ifdef MARIADB_PACKAGE_VERSION_ID
+    WPFatal(mysql_get_client_version() == MARIADB_PACKAGE_VERSION_ID,
+        "Used MariaDB Connector/C version (%s) does not match the version used to compile TrinityCore (%s).",
+        mysql_get_client_info(), MARIADB_PACKAGE_VERSION);
+#else
     WPFatal(mysql_get_client_version() >= MIN_MYSQL_CLIENT_VERSION, "TrinityCore does not support MySQL versions below 5.1");
     WPFatal(mysql_get_client_version() == MYSQL_VERSION_ID, "Used MySQL library version (%s) does not match the version used to compile TrinityCore (%s). Search on forum for TCE00011.",
         mysql_get_client_info(), MYSQL_SERVER_VERSION);
+#endif
 }
 
 template <class T>

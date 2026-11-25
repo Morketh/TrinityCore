@@ -26,7 +26,7 @@
 # http://www.slproweb.com/products/Win32OpenSSL.html
 
 set(OPENSSL_EXPECTED_VERSION "1.0")
-set(OPENSSL_MAX_VERSION "1.2")
+set(OPENSSL_MAX_VERSION "4.0")
 
 SET(_OPENSSL_ROOT_HINTS
   "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenSSL (32-bit)_is1;Inno Setup: App Path]"
@@ -206,6 +206,25 @@ if (OPENSSL_INCLUDE_DIR)
   if (_OPENSSL_VERSION)
     set(OPENSSL_VERSION "${_OPENSSL_VERSION}")
   else (_OPENSSL_VERSION)
+    file(STRINGS "${OPENSSL_INCLUDE_DIR}/openssl/opensslv.h" openssl_version_major_line
+         REGEX "^# *define[\\t ]+OPENSSL_VERSION_MAJOR[\\t ]+[0-9]+$")
+    if (openssl_version_major_line)
+      file(STRINGS "${OPENSSL_INCLUDE_DIR}/openssl/opensslv.h" openssl_version_minor_line
+           REGEX "^# *define[\\t ]+OPENSSL_VERSION_MINOR[\\t ]+[0-9]+$")
+      file(STRINGS "${OPENSSL_INCLUDE_DIR}/openssl/opensslv.h" openssl_version_patch_line
+           REGEX "^# *define[\\t ]+OPENSSL_VERSION_PATCH[\\t ]+[0-9]+$")
+
+      string(REGEX REPLACE ".*OPENSSL_VERSION_MAJOR[\\t ]+([0-9]+).*"
+             "\\1" OPENSSL_VERSION_MAJOR "${openssl_version_major_line}")
+      string(REGEX REPLACE ".*OPENSSL_VERSION_MINOR[\\t ]+([0-9]+).*"
+             "\\1" OPENSSL_VERSION_MINOR "${openssl_version_minor_line}")
+      string(REGEX REPLACE ".*OPENSSL_VERSION_PATCH[\\t ]+([0-9]+).*"
+             "\\1" OPENSSL_VERSION_FIX "${openssl_version_patch_line}")
+
+      set(OPENSSL_VERSION_PATCH "00")
+      set(OPENSSL_VERSION_PATCH_STRING "")
+      set(OPENSSL_VERSION "${OPENSSL_VERSION_MAJOR}.${OPENSSL_VERSION_MINOR}.${OPENSSL_VERSION_FIX}")
+    else()
     file(STRINGS "${OPENSSL_INCLUDE_DIR}/openssl/opensslv.h" openssl_version_str
          REGEX "^# *define[\t ]+OPENSSL_VERSION_NUMBER[\t ]+0x[0-9][0-9][0-9][0-9][0-9][0-9].*")
 
@@ -236,6 +255,7 @@ if (OPENSSL_INCLUDE_DIR)
     endif (NOT OPENSSL_VERSION_PATCH STREQUAL "00")
 
     set(OPENSSL_VERSION "${OPENSSL_VERSION_MAJOR}.${OPENSSL_VERSION_MINOR}.${OPENSSL_VERSION_FIX}${OPENSSL_VERSION_PATCH_STRING}")
+    endif()
   endif (_OPENSSL_VERSION)
 
   include(EnsureVersion)

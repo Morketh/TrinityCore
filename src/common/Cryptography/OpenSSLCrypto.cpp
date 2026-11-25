@@ -17,6 +17,18 @@
 
 #include <OpenSSLCrypto.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <cstdio>
+#include <cstdlib>
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/provider.h>
+
+static OSSL_PROVIDER* defaultProvider = nullptr;
+static OSSL_PROVIDER* legacyProvider = nullptr;
+#endif
+
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
 #include <vector>
 #include <thread>
 #include <mutex>
@@ -37,6 +49,7 @@ static void threadIdCallback(CRYPTO_THREADID * id)
     (void)id;
     CRYPTO_THREADID_set_numeric(id, std::hash<std::thread::id>()(std::this_thread::get_id()));
 }
+#endif
 
 void OpenSSLCrypto::threadsSetup()
 {
@@ -44,8 +57,9 @@ void OpenSSLCrypto::threadsSetup()
     ValgrindRandomSetup();
 #endif
 
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
     cryptoLocks.resize(CRYPTO_num_locks());
-    for(int i = 0 ; i < CRYPTO_num_locks(); ++i)
+    for (int i = 0; i < CRYPTO_num_locks(); ++i)
     {
         cryptoLocks[i] = new std::mutex();
     }
@@ -55,17 +69,54 @@ void OpenSSLCrypto::threadsSetup()
 
     (void)&lockingCallback;
     CRYPTO_set_locking_callback(lockingCallback);
+#endif
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    defaultProvider = OSSL_PROVIDER_load(nullptr, "default");
+    if (!defaultProvider)
+    {
+        std::fputs("OpenSSL: failed to load the default provider\n", stderr);
+        ERR_print_errors_fp(stderr);
+        std::abort();
+    }
+
+    legacyProvider = OSSL_PROVIDER_load(nullptr, "legacy");
+    if (!legacyProvider)
+    {
+        std::fputs("OpenSSL: failed to load the legacy provider required for RC4/Warden\n", stderr);
+        ERR_print_errors_fp(stderr);
+        OSSL_PROVIDER_unload(defaultProvider);
+        defaultProvider = nullptr;
+        std::abort();
+    }
+#endif
 }
 
 void OpenSSLCrypto::threadsCleanup()
 {
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
     CRYPTO_set_locking_callback(nullptr);
     CRYPTO_THREADID_set_callback(nullptr);
-    for(int i = 0 ; i < CRYPTO_num_locks(); ++i)
+    for (int i = 0; i < CRYPTO_num_locks(); ++i)
     {
         delete cryptoLocks[i];
     }
     cryptoLocks.resize(0);
+#endif
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    if (legacyProvider)
+    {
+        OSSL_PROVIDER_unload(legacyProvider);
+        legacyProvider = nullptr;
+    }
+
+    if (defaultProvider)
+    {
+        OSSL_PROVIDER_unload(defaultProvider);
+        defaultProvider = nullptr;
+    }
+#endif
 }
 
 #ifdef VALGRIND
