@@ -46,10 +46,10 @@ unmodified original.
   input/output paths, sizes, SHA-256 digests, on-disk verification,
   and every applied patch with RVA, file offset, and evidence.
 
-Expected output for the current catalog (P004 only):
+Expected output for the current catalog (P004 + P006):
 
 - Size: 45,646,824 bytes
-- SHA-256: `2bfe311796d98c68def0564b14a748dc9474aab66c38ee9e5ee5f9e3305f2889`
+- SHA-256: `7edb461b54a9e225735f7d5271f1aafce4977ca23074f28c801436777dbaa7ba`
 
 ## Safety model
 
@@ -91,6 +91,7 @@ Rules:
 | ID   | Description | RVA | File offset | Footprint |
 | ---- | ----------- | --- | ----------- | --------- |
 | P004 | Redirect certificate fingerprint URL (`http://nydus.battle.net/Bnet/zxx/client/bgs-key-fingerprint`) to `http://127.0.0.1:1/Bnet/client/bgs-key-fingerprint`, NUL-padded to the identical 59-byte field | `0x2373608` | `0x2372408` | 59 bytes |
+| P006 | Move launcher registry key namespace (`Software\Blizzard Entertainment\Battle.net\Launch Options\`) to `Software\AscEmu Server Emulator\Battle.net\Launch Options\` — exactly 58 bytes, single trailing backslash, no padding, terminator untouched | `0x22DE208` | `0x22DD008` | 58 bytes |
 
 ### Disabled candidates (not verified — do not enable blindly)
 
@@ -100,7 +101,6 @@ Rules:
 | P002 | Original world RSA modulus bytes unknown (candidate sites `0x223C5F0`, `0x22F0E60`) |
 | P003 | Legacy versions endpoint absent; Firestorm candidates unverified |
 | P005 | Original certificate signing modulus bytes unknown |
-| P006 | Original string verified at file offset `0x22DD008` (58 bytes, unique): `Software\Blizzard Entertainment\Battle.net\Launch Options\` — but the proposed replacement ends in a doubled backslash (59 bytes) and does not fit the field. Blocked pending an exact same-footprint replacement |
 
 ## Constraints
 

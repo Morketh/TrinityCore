@@ -31,14 +31,6 @@ namespace bfa_client_builder
     //                                    Firestorm candidates unverified.
     //   P005 Certificate signing modulus trailer identified; original
     //                                    modulus bytes unknown.
-    //   P006 Launcher registry suffix .. original string verified at file
-    //                                    offset 0x22DD008 (58 bytes,
-    //                                    unique), but the proposed
-    //                                    replacement ends in a doubled
-    //                                    backslash (59 bytes) and would
-    //                                    not fit the 58-byte field.
-    //                                    Blocked pending an exact,
-    //                                    same-footprint replacement.
 
     // -----------------------------------------------------------------
     // P004 - Certificate fingerprint URL redirect
@@ -68,6 +60,34 @@ namespace bfa_client_builder
         sizeof(P004_REPLACEMENT_URL) - 1 <= P004_FOOTPRINT,
         "P004 replacement URL must fit the original footprint");
 
+    // -----------------------------------------------------------------
+    // P006 - Launcher registry key namespace
+    //
+    // File offset 0x22DD008 (.rdata), RVA 0x22DE208.
+    // Original: unique NUL-terminated registry key prefix, exactly
+    // 58 bytes before the terminator; one occurrence in the image.
+    // Replacement: exactly 58 bytes with a single trailing backslash,
+    // filling the identical footprint with no padding; the string
+    // terminator at index 58 is untouched.
+    // -----------------------------------------------------------------
+
+    static const char P006_ORIGINAL_KEY[] =
+        "Software\\Blizzard Entertainment\\Battle.net\\Launch Options\\";
+
+    static const char P006_REPLACEMENT_KEY[] =
+        "Software\\AscEmu Server Emulator\\Battle.net\\Launch Options\\";
+
+    static const size_t P006_FOOTPRINT = 58;
+    static const uint32_t P006_RVA = 0x22DE208;
+
+    static_assert(
+        sizeof(P006_ORIGINAL_KEY) - 1 == P006_FOOTPRINT,
+        "P006 original key length must equal the verified footprint");
+
+    static_assert(
+        sizeof(P006_REPLACEMENT_KEY) - 1 == P006_FOOTPRINT,
+        "P006 replacement key length must equal the original footprint");
+
     struct CatalogEntry
     {
         PatchOperation operation;
@@ -93,6 +113,23 @@ namespace bfa_client_builder
         const std::string text(P004_REPLACEMENT_URL);
         std::vector<uint8_t> bytes(text.begin(), text.end());
         bytes.resize(P004_FOOTPRINT, 0x00);
+        return bytes;
+    }
+
+    inline std::vector<uint8_t> makeP006OriginalBytes()
+    {
+        const std::string text(P006_ORIGINAL_KEY);
+        return std::vector<uint8_t>(text.begin(), text.end());
+    }
+
+    inline std::vector<uint8_t> makeP006ReplacementBytes()
+    {
+        // Exactly 58 bytes with a single trailing backslash; fills the
+        // footprint completely, so no NUL padding is appended here. The
+        // on-disk terminator at index 58 remains untouched.
+        const std::string text(P006_REPLACEMENT_KEY);
+        std::vector<uint8_t> bytes(text.begin(), text.end());
+        bytes.resize(P006_FOOTPRINT, 0x00);
         return bytes;
     }
 
@@ -132,6 +169,38 @@ namespace bfa_client_builder
                     "Redirect certificate fingerprint URL to a closed "
                     "local port"),
                 evidence));
+
+        const std::vector<uint8_t> keyOriginalBytes =
+            makeP006OriginalBytes();
+        const std::vector<uint8_t> keyReplacementBytes =
+            makeP006ReplacementBytes();
+
+        PatchEvidence keyEvidence;
+        keyEvidence.patchId = "P006";
+        keyEvidence.rva = P006_RVA;
+        keyEvidence.originalBytes = keyOriginalBytes;
+        keyEvidence.replacementBytes = keyReplacementBytes;
+        keyEvidence.source =
+            "Byte scan of prepared input /home/admiral/bfa35662-Wow.exe "
+            "(SHA-256 8177403a8708fe643478cf16f5e053fe"
+            "969363eadb68a7243f77751fe725bcf9, 45646824 bytes)";
+        keyEvidence.observation =
+            "Unique NUL-terminated registry key prefix at file offset "
+            "0x22DD008 (.rdata, RVA 0x22DE208), one occurrence in the "
+            "image, exactly 58 bytes before the terminator; approved "
+            "AscEmu replacement is exactly 58 bytes with a single "
+            "trailing backslash, filling the identical footprint with "
+            "the terminator untouched";
+
+        entries.push_back(
+            CatalogEntry(
+                PatchOperation(
+                    P006_RVA,
+                    keyOriginalBytes,
+                    keyReplacementBytes,
+                    "P006",
+                    "Move launcher registry key to the AscEmu namespace"),
+                keyEvidence));
 
         return entries;
     }
