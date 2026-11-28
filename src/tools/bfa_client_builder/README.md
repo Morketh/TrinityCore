@@ -42,13 +42,32 @@ permissions are excluded from cross-platform determinism comparisons.
 
     bfa_client_patcher <input-BFA-8.3.7-build-35662.exe> <output.exe>
 
-### Linux
+### Production build (TrinityCore CMake)
+
+The builder is integrated into TrinityCore's normal CMake hierarchy
+(TOOLS=ON, the default):
+
+    cmake -S . -B build -DTOOLS=1 -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --target bfa_client_patcher bfa_client_inspector
+
+Both executables also install with the standard tools install rules.
+The builder keeps its stricter warning policy (-Wall -Wextra
+-Wpedantic -Werror, /W4 /WX on MSVC) independently of TrinityCore's
+WITH_WARNINGS default.
+
+### Linux (standalone / development)
 
 Requirements: g++ (C++11), OpenSSL libcrypto development headers,
 bash, python3 (test scripts only).
 
-    ./build_builder.sh [output-dir]        # defaults to ./out
-    ./tests/run_all_tests.sh               # 9 suites
+    ./build_builder.sh [output-dir]        # optional dev helper, defaults to ./out
+    ./tests/run_all_tests.sh               # 9 suites, optional test launcher
+    # or via CMake:
+    cmake -S . -B build -DBFA_BUILD_TESTS=ON && cmake --build build -j
+    ctest --test-dir build --output-on-failure
+
+The *.sh scripts are development/test conveniences, not the
+production build path.
 
 ### Windows (native)
 
