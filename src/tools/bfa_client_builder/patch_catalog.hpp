@@ -88,6 +88,52 @@ namespace bfa_client_builder
         sizeof(P006_REPLACEMENT_KEY) - 1 == P006_FOOTPRINT,
         "P006 replacement key length must equal the original footprint");
 
+    // -----------------------------------------------------------------
+    // P007 - NGDP versions discovery endpoint
+    // P008 - NGDP cdns discovery endpoint
+    //
+    // Both strings occur exactly once in the prepared input, in .rdata.
+    // The replacements deliberately include explicit port 80: the
+    // 14-character IP literal is three characters shorter than the
+    // 17-character Firestorm hostname, and ':80' makes each replacement
+    // exactly the original length. Only the non-NUL character bytes are
+    // changed; terminators and all following residue bytes are untouched.
+    // -----------------------------------------------------------------
+
+    static const char P007_ORIGINAL_URL[] =
+        "http://WOW-CDN.FSTORM.EU/versions/35662";
+
+    static const char P007_REPLACEMENT_URL[] =
+        "http://100.123.39.121:80/versions/35662";
+
+    static const size_t P007_FOOTPRINT = 39;
+    static const uint32_t P007_RVA = 0x212D450;
+
+    static const char P008_ORIGINAL_URL[] =
+        "http://WOW-CDN.FSTORM.EU/cdns/35662";
+
+    static const char P008_REPLACEMENT_URL[] =
+        "http://100.123.39.121:80/cdns/35662";
+
+    static const size_t P008_FOOTPRINT = 35;
+    static const uint32_t P008_RVA = 0x212D480;
+
+    static_assert(
+        sizeof(P007_ORIGINAL_URL) - 1 == P007_FOOTPRINT,
+        "P007 original URL length must equal the verified footprint");
+
+    static_assert(
+        sizeof(P007_REPLACEMENT_URL) - 1 == P007_FOOTPRINT,
+        "P007 replacement URL length must equal the original footprint");
+
+    static_assert(
+        sizeof(P008_ORIGINAL_URL) - 1 == P008_FOOTPRINT,
+        "P008 original URL length must equal the verified footprint");
+
+    static_assert(
+        sizeof(P008_REPLACEMENT_URL) - 1 == P008_FOOTPRINT,
+        "P008 replacement URL length must equal the original footprint");
+
     struct CatalogEntry
     {
         PatchOperation operation;
@@ -131,6 +177,30 @@ namespace bfa_client_builder
         std::vector<uint8_t> bytes(text.begin(), text.end());
         bytes.resize(P006_FOOTPRINT, 0x00);
         return bytes;
+    }
+
+    inline std::vector<uint8_t> makeP007OriginalBytes()
+    {
+        const std::string text(P007_ORIGINAL_URL);
+        return std::vector<uint8_t>(text.begin(), text.end());
+    }
+
+    inline std::vector<uint8_t> makeP007ReplacementBytes()
+    {
+        const std::string text(P007_REPLACEMENT_URL);
+        return std::vector<uint8_t>(text.begin(), text.end());
+    }
+
+    inline std::vector<uint8_t> makeP008OriginalBytes()
+    {
+        const std::string text(P008_ORIGINAL_URL);
+        return std::vector<uint8_t>(text.begin(), text.end());
+    }
+
+    inline std::vector<uint8_t> makeP008ReplacementBytes()
+    {
+        const std::string text(P008_REPLACEMENT_URL);
+        return std::vector<uint8_t>(text.begin(), text.end());
     }
 
     // Enabled entries only. Each entry pairs the operation with the
@@ -201,6 +271,70 @@ namespace bfa_client_builder
                     "P006",
                     "Move launcher registry key to the AscEmu namespace"),
                 keyEvidence));
+
+        const std::vector<uint8_t> versionsOriginalBytes =
+            makeP007OriginalBytes();
+        const std::vector<uint8_t> versionsReplacementBytes =
+            makeP007ReplacementBytes();
+
+        PatchEvidence versionsEvidence;
+        versionsEvidence.patchId = "P007";
+        versionsEvidence.rva = P007_RVA;
+        versionsEvidence.originalBytes = versionsOriginalBytes;
+        versionsEvidence.replacementBytes = versionsReplacementBytes;
+        versionsEvidence.source =
+            "Static PE byte and section analysis of the prepared input, "
+            "plus wow-login-investigation.pcap first-startup evidence";
+        versionsEvidence.observation =
+            "Unique 39-byte versions URL at file offset 0x212C250 "
+            "(.rdata, RVA 0x212D450) with its NUL terminator intact. "
+            "Capture shows GET /versions/35662 on WOW-CDN.FSTORM.EU:80. "
+            "The IP-plus-explicit-port replacement is also exactly 39 "
+            "bytes; the complete address is changed without relocation. "
+            "Runtime redirection additionally requires self-hosted TSV "
+            "responses whose content hosts point to our infrastructure";
+
+        entries.push_back(
+            CatalogEntry(
+                PatchOperation(
+                    P007_RVA,
+                    versionsOriginalBytes,
+                    versionsReplacementBytes,
+                    "P007",
+                    "Redirect NGDP versions discovery to the test CDN"),
+                versionsEvidence));
+
+        const std::vector<uint8_t> cdnsOriginalBytes =
+            makeP008OriginalBytes();
+        const std::vector<uint8_t> cdnsReplacementBytes =
+            makeP008ReplacementBytes();
+
+        PatchEvidence cdnsEvidence;
+        cdnsEvidence.patchId = "P008";
+        cdnsEvidence.rva = P008_RVA;
+        cdnsEvidence.originalBytes = cdnsOriginalBytes;
+        cdnsEvidence.replacementBytes = cdnsReplacementBytes;
+        cdnsEvidence.source =
+            "Static PE byte and section analysis of the prepared input, "
+            "plus wow-login-investigation.pcap first-startup evidence";
+        cdnsEvidence.observation =
+            "Unique 35-byte cdns URL at file offset 0x212C280 "
+            "(.rdata, RVA 0x212D480) with its NUL terminator intact. "
+            "Capture shows GET /cdns/35662 on WOW-CDN.FSTORM.EU:80. "
+            "The IP-plus-explicit-port replacement is also exactly 35 "
+            "bytes; the complete address is changed without relocation. "
+            "Runtime redirection additionally requires self-hosted TSV "
+            "responses whose content hosts point to our infrastructure";
+
+        entries.push_back(
+            CatalogEntry(
+                PatchOperation(
+                    P008_RVA,
+                    cdnsOriginalBytes,
+                    cdnsReplacementBytes,
+                    "P008",
+                    "Redirect NGDP CDN discovery to the test CDN"),
+                cdnsEvidence));
 
         return entries;
     }

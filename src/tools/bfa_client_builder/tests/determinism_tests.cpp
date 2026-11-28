@@ -13,26 +13,28 @@
 // Cross-platform determinism test.
 //
 // The same synthetic PE fixture (production-accurate section table,
-// zero-filled image) carries the verified P004 and P006 original bytes
-// at their production file offsets. The real production catalog is run
-// through the full transactional pipeline. The resulting output digest
-// must be identical on every platform: filesystem permissions and
-// metadata are deliberately excluded from this comparison.
+// zero-filled image) carries the verified P004, P006, P007, and P008
+// original bytes at their production file offsets. The real production
+// catalog is run through the full transactional pipeline. The resulting
+// output digest must be identical on every platform: filesystem
+// permissions and metadata are deliberately excluded from this comparison.
 
 using namespace bfa_client_builder;
 
 namespace
 {
     // Digest of the patched fixture, computed from the byte-level
-    // definition of P004 + P006 applied to makeBfa35662Fixture().
-    // Independently reproduced by a Python reconstruction of the
-    // fixture bytes; the Windows build must produce the identical
-    // value.
+    // definition of P004 + P006 + P007 + P008 applied to
+    // makeBfa35662Fixture(). Independently reproduced by a Python
+    // reconstruction of the fixture bytes; the Windows build must produce
+    // the identical value.
     const char* const ExpectedFixtureDigest =
-        "e209443c4cc274b39098d41aef95fde17bb9c5492e0996f626a6fa15d445d187";
+        "af58913fee9847b981dcbb4db45fba3c26ba9e86945a71765c87bcd6290c244b";
 
     const size_t P004FileOffset = 0x2372408;
     const size_t P006FileOffset = 0x22DD008;
+    const size_t P007FileOffset = 0x212C250;
+    const size_t P008FileOffset = 0x212C280;
 
     bool runDeterminismCheck(std::string& actualDigest)
     {
@@ -42,7 +44,7 @@ namespace
         const std::vector<CatalogEntry> entries =
             verifiedPatchCatalogEntries();
 
-        if (entries.size() != 2)
+        if (entries.size() != 4)
             return false;
 
         // Plant the verified original bytes at production offsets so
@@ -55,6 +57,10 @@ namespace
                 fileOffset = P004FileOffset;
             else if (entries[i].operation.patchId == "P006")
                 fileOffset = P006FileOffset;
+            else if (entries[i].operation.patchId == "P007")
+                fileOffset = P007FileOffset;
+            else if (entries[i].operation.patchId == "P008")
+                fileOffset = P008FileOffset;
             else
                 return false;
 
@@ -149,7 +155,7 @@ namespace
         const bool consistent =
             publishedDigest == report.outputSha256 &&
             report.verifiedOnDisk &&
-            report.appliedPatches.size() == 2 &&
+            report.appliedPatches.size() == 4 &&
             published.size() == fixtureData.size();
 
         tests::removeDirectoryRecursive(directory);

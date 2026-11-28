@@ -36,6 +36,44 @@ namespace
     const size_t ExpectedP004FileOffset = 0x2372408;
     const size_t ExpectedP004Footprint = 59;
 
+    const uint32_t ExpectedP007Rva = 0x212D450;
+    const size_t ExpectedP007FileOffset = 0x212C250;
+    const size_t ExpectedP007Footprint = 39;
+
+    const uint32_t ExpectedP008Rva = 0x212D480;
+    const size_t ExpectedP008FileOffset = 0x212C280;
+    const size_t ExpectedP008Footprint = 35;
+
+    struct ExpectedCdnOperation
+    {
+        const char* patchId;
+        uint32_t rva;
+        size_t fileOffset;
+        size_t footprint;
+        const char* original;
+        const char* replacement;
+    };
+
+    const ExpectedCdnOperation ExpectedCdnOperations[] =
+    {
+        {
+            "P007",
+            ExpectedP007Rva,
+            ExpectedP007FileOffset,
+            ExpectedP007Footprint,
+            "http://WOW-CDN.FSTORM.EU/versions/35662",
+            "http://100.123.39.121:80/versions/35662"
+        },
+        {
+            "P008",
+            ExpectedP008Rva,
+            ExpectedP008FileOffset,
+            ExpectedP008Footprint,
+            "http://WOW-CDN.FSTORM.EU/cdns/35662",
+            "http://100.123.39.121:80/cdns/35662"
+        }
+    };
+
     std::vector<uint8_t> toBytes(const char* text)
     {
         const std::string value(text);
@@ -67,7 +105,7 @@ namespace
             return false;
 
         // P004 must remain present and ordered first.
-        if (entries.size() != 2)
+        if (entries.size() != 4)
             return false;
 
         if (entries[0].operation.patchId != "P004")
@@ -422,6 +460,268 @@ namespace
             appliedPatches.empty();
     }
 
+    bool testCdnEntriesHaveExactVerifiedBytes()
+    {
+        const std::vector<CatalogEntry> entries =
+            verifiedPatchCatalogEntries();
+
+        for (size_t i = 0; i < 2; ++i)
+        {
+            const ExpectedCdnOperation& expected =
+                ExpectedCdnOperations[i];
+            const CatalogEntry* entry =
+                findEntry(entries, expected.patchId);
+
+            if (entry == nullptr)
+                return false;
+
+            if (entry->operation.rva != expected.rva ||
+                entry->evidence.rva != expected.rva ||
+                entry->evidence.patchId != expected.patchId)
+                return false;
+
+            const std::vector<uint8_t> expectedOriginal =
+                toBytes(expected.original);
+            const std::vector<uint8_t> expectedReplacement =
+                toBytes(expected.replacement);
+
+            if (expectedOriginal.size() != expected.footprint ||
+                expectedReplacement.size() != expected.footprint)
+                return false;
+
+            if (entry->operation.expectedOriginal != expectedOriginal ||
+                entry->operation.replacement != expectedReplacement ||
+                entry->evidence.originalBytes != expectedOriginal ||
+                entry->evidence.replacementBytes != expectedReplacement)
+                return false;
+
+            // Same-length, ASCII-only replacements with no embedded
+            // terminators: the on-disk NUL after each field is preserved.
+            for (size_t j = 0; j < expectedReplacement.size(); ++j)
+            {
+                if (expectedReplacement[j] == 0x00)
+                    return false;
+            }
+        }
+
+        // Independent targets must not overlap each other or the existing
+        // P004/P006 ranges.
+        const ExpectedCdnOperation& versions = ExpectedCdnOperations[0];
+        const ExpectedCdnOperation& cdns = ExpectedCdnOperations[1];
+
+        if (versions.fileOffset + versions.footprint > cdns.fileOffset)
+            return false;
+
+        if (cdns.fileOffset < versions.fileOffset + versions.footprint)
+            return false;
+
+        return cdns.fileOffset + cdns.footprint <= ExpectedP004FileOffset;
+    }
+
+    struct CdnFixtureEnvironment
+    {
+        std::vector<uint8_t> data;
+        PeImage image;
+
+        static bool plant(
+            std::vector<uint8_t>& destination,
+            size_t offset,
+            const char* text)
+        {
+            const std::vector<uint8_t> bytes = toBytes(text);
+
+            if (destination.size() < offset + bytes.size() + 1)
+                return false;
+
+            std::memcpy(
+                destination.data() + offset, bytes.data(), bytes.size());
+            destination[offset + bytes.size()] = 0x00;
+            return true;
+        }
+
+        bool initialize()
+        {
+            data = bfa_client_builder::tests::makeBfa35662Fixture();
+
+            for (size_t i = 0; i < 2; ++i)
+            {
+                if (!plant(
+                        data,
+                        ExpectedCdnOperations[i].fileOffset,
+                        ExpectedCdnOperations[i].original))
+                    return false;
+            }
+
+            // Plant the actual post-terminator residue observed around
+            // these strings. Applying either operation must not touch it.
+            if (!plant(data, 0x212C278, "ons") ||
+                !plant(data, 0x212C2A4, "dns") ||
+                !plant(data, 0x212C2A8, "wow"))
+                return false;
+
+            // Unrelated logon and stock CDN data must remain unchanged.
+            if (!plant(data, 0x2130E80,
+                    ".legion.logon.firestorm-servers.com") ||
+                !plant(data, 0x236B150,
+                    "http://${region}.depot.battle.net:1119/${hash}.${usage}") ||
+                !plant(data, 0x236B188,
+                    "http://${region}.depot.battlenet.com.cn:1119/${hash}.${usage}"))
+                return false;
+
+            PeParseError parseError = PeParseError::None;
+            return parsePeImage(data, image, parseError);
+        }
+    };
+
+    bool testCdnOperationsApplyIndependentlyAndPreserveNeighbors()
+    {
+        CdnFixtureEnvironment environment;
+
+        if (!environment.initialize())
+            return false;
+
+        const std::vector<CatalogEntry> entries =
+            verifiedPatchCatalogEntries();
+
+        for (size_t i = 0; i < 2; ++i)
+        {
+            const ExpectedCdnOperation& expected =
+                ExpectedCdnOperations[i];
+            const CatalogEntry* entry =
+                findEntry(entries, expected.patchId);
+
+            if (entry == nullptr)
+                return false;
+
+            // Validate RVA -> file-offset resolution against the
+            // production-accurate section table.
+            size_t resolvedOffset = 0;
+            PatchTargetError targetError = PatchTargetError::None;
+
+            if (!validatePatchTarget(
+                    environment.data,
+                    environment.image,
+                    entry->operation.rva,
+                    entry->operation.expectedOriginal,
+                    entry->operation.replacement,
+                    resolvedOffset,
+                    targetError))
+                return false;
+
+            if (resolvedOffset != expected.fileOffset)
+                return false;
+
+            std::vector<uint8_t> workingData = environment.data;
+            const std::vector<uint8_t> pristine = environment.data;
+            std::vector<PatchOperation> operations;
+            operations.push_back(entry->operation);
+            std::vector<AppliedPatch> appliedPatches;
+            size_t failedOperationIndex = static_cast<size_t>(-1);
+            PatchPlanError planError = PatchPlanError::None;
+            targetError = PatchTargetError::None;
+
+            if (!applyPatchPlan(
+                    workingData,
+                    environment.image,
+                    operations,
+                    appliedPatches,
+                    failedOperationIndex,
+                    planError,
+                    targetError))
+                return false;
+
+            if (appliedPatches.size() != 1 ||
+                appliedPatches[0].fileOffset != expected.fileOffset ||
+                appliedPatches[0].rva != expected.rva)
+                return false;
+
+            const std::vector<uint8_t> replacement =
+                toBytes(expected.replacement);
+
+            // Full-image containment check, not merely a field check:
+            // only this operation's range may differ. This also proves
+            // the other endpoint, terminators, residue, logon suffix,
+            // and depot templates all retain their original bytes.
+            for (size_t j = 0; j < workingData.size(); ++j)
+            {
+                const bool insideRange =
+                    j >= expected.fileOffset &&
+                    j < expected.fileOffset + expected.footprint;
+
+                if (insideRange)
+                {
+                    if (workingData[j] !=
+                        replacement[j - expected.fileOffset])
+                        return false;
+                }
+                else if (workingData[j] != pristine[j])
+                {
+                    return false;
+                }
+            }
+
+            if (workingData[expected.fileOffset + expected.footprint] != 0)
+                return false;
+        }
+
+        return true;
+    }
+
+    bool testModifiedCdnOriginalsAreRejected()
+    {
+        CdnFixtureEnvironment environment;
+
+        if (!environment.initialize())
+            return false;
+
+        const std::vector<CatalogEntry> entries =
+            verifiedPatchCatalogEntries();
+
+        for (size_t i = 0; i < 2; ++i)
+        {
+            const ExpectedCdnOperation& expected =
+                ExpectedCdnOperations[i];
+            const CatalogEntry* entry =
+                findEntry(entries, expected.patchId);
+
+            if (entry == nullptr)
+                return false;
+
+            CdnFixtureEnvironment rejectedEnvironment;
+            rejectedEnvironment = environment;
+            rejectedEnvironment.data[
+                expected.fileOffset + expected.footprint / 2] ^= 0xFF;
+
+            std::vector<uint8_t> workingData = rejectedEnvironment.data;
+            const std::vector<uint8_t> pristine = workingData;
+            std::vector<PatchOperation> operations;
+            operations.push_back(entry->operation);
+            std::vector<AppliedPatch> appliedPatches;
+            size_t failedOperationIndex = static_cast<size_t>(-1);
+            PatchPlanError planError = PatchPlanError::None;
+            PatchTargetError targetError = PatchTargetError::None;
+
+            const bool applied = applyPatchPlan(
+                workingData,
+                rejectedEnvironment.image,
+                operations,
+                appliedPatches,
+                failedOperationIndex,
+                planError,
+                targetError);
+
+            if (applied ||
+                planError != PatchPlanError::PatchTargetRejected ||
+                targetError != PatchTargetError::OriginalBytesMismatch ||
+                failedOperationIndex != 0 ||
+                workingData != pristine ||
+                !appliedPatches.empty())
+                return false;
+        }
+
+        return true;
+    }
+
     bool runTest(const char* name, bool (*test)())
     {
         const bool passed = test();
@@ -457,7 +757,10 @@ int main()
         runTest("P004 entry unchanged", testP004EntryUnchanged),
         runTest("P006 resolves to expected file offset", testP006ResolvesToExpectedFileOffset),
         runTest("P006 application changes only target range", testP006ApplicationChangesOnlyTargetRange),
-        runTest("Modified P006 original rejected", testModifiedP006OriginalRejected)
+        runTest("Modified P006 original rejected", testModifiedP006OriginalRejected),
+        runTest("P007/P008 exact verified bytes and independent ranges", testCdnEntriesHaveExactVerifiedBytes),
+        runTest("P007/P008 apply independently and preserve neighbors", testCdnOperationsApplyIndependentlyAndPreserveNeighbors),
+        runTest("Modified P007/P008 originals rejected", testModifiedCdnOriginalsAreRejected)
     };
 
     for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); ++i)
