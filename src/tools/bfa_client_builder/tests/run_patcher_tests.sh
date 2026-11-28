@@ -7,6 +7,13 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../../../../" && pwd)
 
 SOURCE_DIR="$REPO_ROOT/src/tools/bfa_client_builder"
 REAL_INPUT="/home/admiral/bfa35662-Wow.exe"
+TEST_SERVER="${BFA_TEST_SERVER:-cdn.example.test}"
+
+EXPECTED_ENDPOINT="$TEST_SERVER"
+case "$EXPECTED_ENDPOINT" in
+    *:*) ;;
+    *) EXPECTED_ENDPOINT="$EXPECTED_ENDPOINT:80" ;;
+esac
 
 BUILD_DIR=$(mktemp -d)
 PATCHER="$BUILD_DIR/bfa_client_patcher"
@@ -68,8 +75,9 @@ fi
 
 # Test 2: A missing input file must be rejected.
 if "$PATCHER" \
-    "$BUILD_DIR/missing.exe" \
-    "$OUTPUT" >"$BUILD_DIR/missing.txt" 2>&1
+    --in "$BUILD_DIR/missing.exe" \
+    --out "$OUTPUT" \
+    --server "$TEST_SERVER" >"$BUILD_DIR/missing.txt" 2>&1
 then
     STATUS=0
 else
@@ -84,6 +92,48 @@ else
     fail "Missing input rejected without publishing output"
 fi
 
+# Test 2b: --out and --server are required; invalid server values fail
+# with usage status before touching the input.
+if "$PATCHER" \
+    --in "$REAL_INPUT" \
+    --server "$TEST_SERVER" >"$BUILD_DIR/missing-out.txt" 2>&1
+then
+    STATUS_OUT=0
+else
+    STATUS_OUT=$?
+fi
+
+if "$PATCHER" \
+    --in "$REAL_INPUT" \
+    --out "$OUTPUT" >"$BUILD_DIR/missing-server.txt" 2>&1
+then
+    STATUS_SERVER=0
+else
+    STATUS_SERVER=$?
+fi
+
+if "$PATCHER" \
+    --in "$REAL_INPUT" \
+    --out "$OUTPUT" \
+    --server "http://invalid.example" >"$BUILD_DIR/bad-server.txt" 2>&1
+then
+    STATUS_BAD_SERVER=0
+else
+    STATUS_BAD_SERVER=$?
+fi
+
+if "$PATCHER" --help >"$BUILD_DIR/help.txt" 2>&1 &&
+   grep -Fq -- '--server ADDR' "$BUILD_DIR/help.txt" &&
+   [ ! -e "$OUTPUT" ] &&
+   [ "$STATUS_OUT" -eq 2 ] &&
+   [ "$STATUS_SERVER" -eq 2 ] &&
+   [ "$STATUS_BAD_SERVER" -eq 2 ]
+then
+    pass "Named arguments, server validation, and --help behave correctly"
+else
+    fail "Named arguments, server validation, and --help behave correctly"
+fi
+
 # Test 3: The known executable must pass identity validation and the
 # verified catalog (P004) must publish the expected patched output.
 if [ ! -f "$REAL_INPUT" ]; then
@@ -94,23 +144,61 @@ fi
 ORIGINAL_SHA=$(sha256sum "$REAL_INPUT" | awk '{print $1}')
 ORIGINAL_SIZE=$(stat -c '%s' "$REAL_INPUT")
 
-EXPECTED_OUTPUT_SHA="18e9df8996daab5f1f7c4b89bcd17a53f73dffe28e18ea79bdb2ce629f29c887"
+EXPECTED_OUTPUT_SHA=$(python3 - "$REAL_INPUT" "$TEST_SERVER" <<'PYEOF'
+import hashlib, sys
+
+image_path, server = sys.argv[1], sys.argv[2].encode()
+
+p004_repl = b'http://127.0.0.1:1/Bnet/client/bgs-key-fingerprint' + b'\x00' * 9
+p006_repl = b'Software\\AscEmu Server Emulator\\Battle.net\\Launch Options\\'
+
+def padded(suffix, footprint):
+    text = b'http://' + server + suffix
+    assert len(text) <= footprint, "server authority does not fit URL footprint"
+    return text + b'\x00' * (footprint - len(text))
+
+p007_repl = padded(b'/versions/35662', 39)
+p008_repl = padded(b'/cdns/35662', 35)
+
+staged = bytearray(open(image_path, 'rb').read())
+for offset, replacement in (
+    (0x2372408, p004_repl),
+    (0x22DD008, p006_repl),
+    (0x212C250, p007_repl),
+    (0x212C280, p008_repl),
+):
+    staged[offset:offset + len(replacement)] = replacement
+
+print(hashlib.sha256(bytes(staged)).hexdigest())
+PYEOF
+)
+
+if [ -z "$EXPECTED_OUTPUT_SHA" ]; then
+    printf 'Could not compute expected output digest for server %s\n' "$TEST_SERVER"
+    exit 1
+fi
 
 # Test 3 prerequisites: independently prove the P007/P008 targets are
 # unique in the actual production input, exact, same-length, independent,
 # and surrounded by the expected terminators/residue. This runs before
 # the production executable is ever patched.
-if python3 - "$REAL_INPUT" <<'PYEOF'
+if python3 - "$REAL_INPUT" "$TEST_SERVER" <<'PYEOF'
 import sys
 image = open(sys.argv[1], 'rb').read()
+server = sys.argv[2].encode()
+
+def padded(suffix, footprint):
+    text = b'http://' + server + suffix
+    assert len(text) <= footprint, "server authority does not fit URL footprint"
+    return text + b'\x00' * (footprint - len(text))
 
 operations = (
     (0x212C250,
      b'http://WOW-CDN.FSTORM.EU/versions/35662',
-     b'http://100.123.39.121:80/versions/35662'),
+     padded(b'/versions/35662', 39)),
     (0x212C280,
      b'http://WOW-CDN.FSTORM.EU/cdns/35662',
-     b'http://100.123.39.121:80/cdns/35662'),
+     padded(b'/cdns/35662', 35)),
 )
 
 for offset, original, replacement in operations:
@@ -139,8 +227,9 @@ else
 fi
 
 if "$PATCHER" \
-    "$REAL_INPUT" \
-    "$OUTPUT" >"$BUILD_DIR/production.txt" 2>&1
+    --in "$REAL_INPUT" \
+    --out "$OUTPUT" \
+    --server "$TEST_SERVER" >"$BUILD_DIR/production.txt" 2>&1
 then
     STATUS=0
 else
@@ -160,6 +249,7 @@ if [ "$STATUS" -eq 0 ] &&
    grep -Fq 'Catalog evidence records: 4' "$BUILD_DIR/production.txt" &&
    grep -Fq 'Patch pipeline: PASS' "$BUILD_DIR/production.txt" &&
    grep -Fq 'On-disk verification: PASS' "$BUILD_DIR/production.txt" &&
+   grep -Fq "CDN server: $EXPECTED_ENDPOINT" "$BUILD_DIR/production.txt" &&
    grep -Fq "Output SHA-256: $EXPECTED_OUTPUT_SHA" "$BUILD_DIR/production.txt" &&
    grep -Fq 'P004' "$BUILD_DIR/production.txt" &&
    grep -Fq 'P006' "$BUILD_DIR/production.txt" &&
@@ -180,12 +270,14 @@ MANIFEST_OK=0
 if sed -n '/^MANIFEST-BEGIN$/,/^MANIFEST-END$/p' "$BUILD_DIR/production.txt" |
    sed '1d;$d' > "$BUILD_DIR/manifest.json" &&
    python3 - "$BUILD_DIR/manifest.json" \
-       "$EXPECTED_OUTPUT_SHA" "$ORIGINAL_SIZE" <<'PYEOF'
+       "$EXPECTED_OUTPUT_SHA" "$ORIGINAL_SIZE" "$EXPECTED_ENDPOINT" <<'PYEOF'
 import json, sys
 manifest = json.load(open(sys.argv[1]))
 expected_sha = sys.argv[2]
 expected_size = int(sys.argv[3])
+expected_server = sys.argv[4]
 assert manifest["manifest_version"] == 1
+assert manifest["cdn_server"] == expected_server
 assert manifest["input"]["sha256"] == "8177403a8708fe643478cf16f5e053fe969363eadb68a7243f77751fe725bcf9"
 assert manifest["input"]["size"] == expected_size
 assert manifest["output"]["sha256"] == expected_sha
@@ -229,10 +321,11 @@ fi
 # replacement fields must match exactly, terminators and neighboring
 # residue/logon/depot bytes must remain intact, and independent in-memory
 # patch application must reproduce the exact published digest.
-if python3 - "$REAL_INPUT" "$OUTPUT" "$EXPECTED_OUTPUT_SHA" <<'PYEOF'
+if python3 - "$REAL_INPUT" "$OUTPUT" "$EXPECTED_OUTPUT_SHA" "$TEST_SERVER" <<'PYEOF'
 import hashlib, sys
 
 input_path, output_path, expected_sha = sys.argv[1], sys.argv[2], sys.argv[3]
+server = sys.argv[4].encode()
 original = open(input_path, 'rb').read()
 patched = open(output_path, 'rb').read()
 
@@ -243,10 +336,15 @@ P006_OFF, P006_LEN = 0x22DD008, 58
 P007_OFF, P007_LEN = 0x212C250, 39
 P008_OFF, P008_LEN = 0x212C280, 35
 
+def padded(suffix, footprint):
+    text = b'http://' + server + suffix
+    assert len(text) <= footprint, "server authority does not fit URL footprint"
+    return text + b'\x00' * (footprint - len(text))
+
 p004_repl = b'http://127.0.0.1:1/Bnet/client/bgs-key-fingerprint' + b'\x00' * 9
 p006_repl = b'Software\\AscEmu Server Emulator\\Battle.net\\Launch Options\\'
-p007_repl = b'http://100.123.39.121:80/versions/35662'
-p008_repl = b'http://100.123.39.121:80/cdns/35662'
+p007_repl = padded(b'/versions/35662', P007_LEN)
+p008_repl = padded(b'/cdns/35662', P008_LEN)
 p004_orig = b'http://nydus.battle.net/Bnet/zxx/client/bgs-key-fingerprint'
 p006_orig = b'Software\\Blizzard Entertainment\\Battle.net\\Launch Options\\'
 p007_orig = b'http://WOW-CDN.FSTORM.EU/versions/35662'
@@ -309,8 +407,9 @@ fi
 # Test 4: A second run onto the same output path must refuse to
 # overwrite and must leave the published file byte-for-byte identical.
 if "$PATCHER" \
-    "$REAL_INPUT" \
-    "$OUTPUT" >"$BUILD_DIR/no-replace.txt" 2>&1
+    --in "$REAL_INPUT" \
+    --out "$OUTPUT" \
+    --server "$TEST_SERVER" >"$BUILD_DIR/no-replace.txt" 2>&1
 then
     STATUS=0
 else

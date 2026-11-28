@@ -11,12 +11,160 @@ namespace
 {
     using namespace bfa_client_builder;
 
-    void printUsage(const char* executable)
+    void printUsage(std::ostream& out, const char* executable)
     {
-        std::cerr
-            << "Usage: " << executable
-            << " <input-BFA-8.3.7-build-35662.exe>"
-            << " <output.exe>\n";
+        out
+            << "Usage: " << executable << " --in <input> --out <output>"
+            << " --server <ip[:port]>\n"
+            << "\n"
+            << "Patch a BFA 8.3.7 build 35662 executable and redirect the\n"
+            << "NGDP versions/cdns discovery endpoints to a CDN you control.\n"
+            << "\n"
+            << "Options:\n"
+            << "  --in PATH      prepared BFA 35662 executable (required)\n"
+            << "  --out PATH     output executable; must not exist (required)\n"
+            << "  --server ADDR  CDN IPv4 address or hostname, optionally\n"
+            << "                 followed by :port (required; max 17 chars;\n"
+            << "                 omitted port means HTTP port 80)\n"
+            << "  -h, --help     show this help and exit\n"
+            << "\n"
+            << "The server address is supplied at runtime and is never stored\n"
+            << "in the builder source, catalog, or tests.\n";
+    }
+
+    struct CommandLineOptions
+    {
+        std::string inputPath;
+        std::string outputPath;
+        std::string server;
+        bool help;
+
+        CommandLineOptions()
+            : help(false)
+        {
+        }
+    };
+
+    enum class CommandLineResult
+    {
+        Ok,
+        HelpRequested,
+        Invalid
+    };
+
+    CommandLineResult parseCommandLine(
+        int argc,
+        char** argv,
+        CommandLineOptions& optionsOut,
+        std::string& errorOut)
+    {
+        optionsOut = CommandLineOptions();
+        errorOut.clear();
+
+        bool seenInput = false;
+        bool seenOutput = false;
+        bool seenServer = false;
+
+        for (int i = 1; i < argc; ++i)
+        {
+            const std::string argument(argv[i]);
+
+            if (argument == "-h" || argument == "--help")
+            {
+                optionsOut.help = true;
+                return CommandLineResult::HelpRequested;
+            }
+
+            std::string name = argument;
+            std::string value;
+            bool hasInlineValue = false;
+
+            const size_t equals = argument.find('=');
+
+            if (equals != std::string::npos)
+            {
+                name = argument.substr(0, equals);
+                value = argument.substr(equals + 1);
+                hasInlineValue = true;
+            }
+
+            if (name != "--in" && name != "--out" && name != "--server")
+            {
+                errorOut = "unknown argument: " + argument;
+                return CommandLineResult::Invalid;
+            }
+
+            if (!hasInlineValue)
+            {
+                if (i + 1 >= argc)
+                {
+                    errorOut = "missing value for " + name;
+                    return CommandLineResult::Invalid;
+                }
+
+                value = argv[++i];
+            }
+
+            if (value.empty())
+            {
+                errorOut = "empty value for " + name;
+                return CommandLineResult::Invalid;
+            }
+
+            if (name == "--in")
+            {
+                if (seenInput)
+                {
+                    errorOut = "--in may be specified only once";
+                    return CommandLineResult::Invalid;
+                }
+
+                seenInput = true;
+                optionsOut.inputPath = value;
+            }
+            else if (name == "--out")
+            {
+                if (seenOutput)
+                {
+                    errorOut = "--out may be specified only once";
+                    return CommandLineResult::Invalid;
+                }
+
+                seenOutput = true;
+                optionsOut.outputPath = value;
+            }
+            else
+            {
+                if (seenServer)
+                {
+                    errorOut = "--server may be specified only once";
+                    return CommandLineResult::Invalid;
+                }
+
+                seenServer = true;
+                optionsOut.server = value;
+            }
+        }
+
+        if (!seenInput)
+        {
+            errorOut = "--in is required";
+            return CommandLineResult::Invalid;
+        }
+
+        if (!seenOutput)
+        {
+            errorOut = "--out is required";
+            return CommandLineResult::Invalid;
+        }
+
+        if (!seenServer)
+        {
+            errorOut = "--server is required";
+            return CommandLineResult::Invalid;
+        }
+
+        return CommandLineResult::Ok;
     }
 
     void printInputFailure(
@@ -155,6 +303,7 @@ namespace
         const std::string& inputPath,
         const FileIdentity& inputFile,
         const std::string& outputPath,
+        const std::string& cdnServer,
         const PatchPipelineReport& report,
         const std::vector<PatchEvidence>& evidence)
     {
@@ -162,6 +311,8 @@ namespace
         std::cout << "{\n";
         std::cout << "  \"manifest_version\": 1,\n";
         std::cout << "  \"target\": \"BFA 8.3.7 build 35662\",\n";
+        std::cout << "  \"cdn_server\": \"" << jsonEscape(cdnServer)
+                  << "\",\n";
         std::cout << "  \"input\": {\n";
         std::cout << "    \"path\": \"" << jsonEscape(inputPath)
                   << "\",\n";
@@ -228,20 +379,41 @@ int main(int argc, char** argv)
 {
     using namespace bfa_client_builder;
 
-    if (argc != 3)
+    CommandLineOptions options;
+    std::string argumentError;
+
+    const CommandLineResult commandLine = parseCommandLine(
+        argc, argv, options, argumentError);
+
+    if (commandLine == CommandLineResult::HelpRequested)
     {
-        printUsage(argv[0]);
+        printUsage(std::cout, argv[0]);
+        return 0;
+    }
+
+    if (commandLine == CommandLineResult::Invalid)
+    {
+        std::cerr << "Command line: REJECTED\n";
+        std::cerr << "Argument error: " << argumentError << '\n';
+        printUsage(std::cerr, argv[0]);
         return 2;
     }
 
-    const std::string inputPath(argv[1]);
-    const std::string outputPath(argv[2]);
+    std::string serverError;
 
-    if (inputPath.empty() || outputPath.empty())
+    if (!validateCdnServer(options.server, serverError))
     {
-        printUsage(argv[0]);
+        std::cerr << "Command line: REJECTED\n";
+        std::cerr << "Server error: " << serverError << '\n';
+        printUsage(std::cerr, argv[0]);
         return 2;
     }
+
+    const std::string inputPath = options.inputPath;
+    const std::string outputPath = options.outputPath;
+    const std::string cdnAuthority = options.server;
+    const std::string cdnEndpoint =
+        normalizedCdnServerEndpoint(options.server);
 
     const ExecutableIdentity expectedPe =
         bfa837Build35662Identity();
@@ -280,15 +452,16 @@ int main(int argc, char** argv)
 
     std::cout << "Input validation: PASS\n";
     std::cout << "Build: BFA 8.3.7 / 35662\n";
+    std::cout << "CDN server: " << cdnEndpoint << '\n';
     std::cout << "Input: " << inputPath << '\n';
     std::cout << "Input size: " << workingData.size() << " bytes\n";
     std::cout << "Input SHA-256: " << expectedFile.sha256 << '\n';
 
     const std::vector<PatchOperation> operations =
-        verifiedPatchCatalog();
+        verifiedPatchCatalog(cdnAuthority);
 
     const std::vector<PatchEvidence> evidence =
-        verifiedPatchEvidenceCatalog();
+        verifiedPatchEvidenceCatalog(cdnAuthority);
 
     std::cout << "Catalog operations: "
               << operations.size() << '\n';
@@ -358,6 +531,7 @@ int main(int argc, char** argv)
         inputPath,
         expectedFile,
         outputPath,
+        cdnEndpoint,
         report,
         evidence);
 

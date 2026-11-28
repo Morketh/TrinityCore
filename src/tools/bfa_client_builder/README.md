@@ -40,16 +40,26 @@ permissions are excluded from cross-platform determinism comparisons.
 
 ## Usage
 
-    bfa_client_patcher <input-BFA-8.3.7-build-35662.exe> <output.exe>
+    bfa_client_patcher --in <input-BFA-8.3.7-build-35662.exe> \
+      --out <output.exe> --server <ip[:port]>
     bfa_client_inspector <input-BFA-8.3.7-build-35662.exe>
 
 The patcher validates the exact prepared input before publishing anything;
-the output path must not already exist. A typical TrinityCore-tree run is:
+the output path must not already exist. The CDN address is runtime input:
+it is never stored in the builder source, catalog, tests, or documentation.
 
     ./build/src/tools/bfa_client_builder/bfa_client_inspector \
       /home/admiral/bfa35662-Wow.exe
     ./build/src/tools/bfa_client_builder/bfa_client_patcher \
-      /home/admiral/bfa35662-Wow.exe ./bfa35662-Wow-patched-cdn.exe
+      --in /home/admiral/bfa35662-Wow.exe \
+      --out ./bfa35662-Wow-patched-cdn.exe \
+      --server cdn.example.test
+
+`--server` accepts an IPv4 address or hostname with an optional `:port`.
+An omitted port means HTTP port 80. The complete authority may be at most
+17 characters (derived from `http://<server>/versions/35662` fitting its
+fixed 39-byte footprint). The build manifest records the effective
+`cdn_server` as `host:port`, making port 80 explicit when omitted.
 
 ### Production build (TrinityCore CMake)
 
@@ -175,7 +185,9 @@ unmodified original.
 Expected output for the current catalog (P004 + P006 + P007 + P008):
 
 - Size: 45,646,824 bytes
-- SHA-256: `18e9df8996daab5f1f7c4b89bcd17a53f73dffe28e18ea79bdb2ce629f29c887`
+- SHA-256: printed by the patcher and recorded in the build manifest;
+  it varies with the operator-supplied `--server` value and therefore
+  is intentionally not stored in this repository.
 
 ## Safety model
 
@@ -218,12 +230,13 @@ Rules:
 | ---- | ----------- | --- | ----------- | --------- |
 | P004 | Redirect certificate fingerprint URL (`http://nydus.battle.net/Bnet/zxx/client/bgs-key-fingerprint`) to `http://127.0.0.1:1/Bnet/client/bgs-key-fingerprint`, NUL-padded to the identical 59-byte field | `0x2373608` | `0x2372408` | 59 bytes |
 | P006 | Move launcher registry key namespace (`Software\Blizzard Entertainment\Battle.net\Launch Options\`) to `Software\AscEmu Server Emulator\Battle.net\Launch Options\` — exactly 58 bytes, single trailing backslash, no padding, terminator untouched | `0x22DE208` | `0x22DD008` | 58 bytes |
-| P007 | Redirect NGDP versions discovery (`http://WOW-CDN.FSTORM.EU/versions/35662`) to `http://100.123.39.121:80/versions/35662` — exact same-length 39-byte replacement, terminator and following residue untouched | `0x212D450` | `0x212C250` | 39 bytes |
-| P008 | Redirect NGDP CDN discovery (`http://WOW-CDN.FSTORM.EU/cdns/35662`) to `http://100.123.39.121:80/cdns/35662` — exact same-length 35-byte replacement, terminator and following residue untouched | `0x212D480` | `0x212C280` | 35 bytes |
+| P007 | Redirect NGDP versions discovery (`http://WOW-CDN.FSTORM.EU/versions/35662`) to the runtime `--server` authority; URL is NUL-padded within the original 39-byte footprint, terminator and following residue untouched | `0x212D450` | `0x212C250` | 39 bytes |
+| P008 | Redirect NGDP CDN discovery (`http://WOW-CDN.FSTORM.EU/cdns/35662`) to the runtime `--server` authority; URL is NUL-padded within the original 35-byte footprint, terminator and following residue untouched | `0x212D480` | `0x212C280` | 35 bytes |
 
 P007/P008 are statically verified against the prepared input and
-first-startup packet capture, but redirected runtime traffic is not
-claimed until a later controlled run. A working self-host also needs
+first-startup packet capture; the replacement authority is supplied by
+the operator at runtime and is never committed. Redirected runtime traffic
+is not claimed until a controlled run. A working self-host also needs
 `/versions/35662` and `/cdns/35662` responses whose CDN hosts point back
 to our infrastructure, plus matching `config/` and `data/` trees; the
 executable patch alone cannot move those content requests off Firestorm.

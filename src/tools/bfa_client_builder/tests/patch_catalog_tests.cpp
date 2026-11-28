@@ -3,6 +3,7 @@
 #include "../patch_target.hpp"
 #include "pe_fixture.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -44,6 +45,11 @@ namespace
     const size_t ExpectedP008FileOffset = 0x212C280;
     const size_t ExpectedP008Footprint = 35;
 
+    // Documentation-only hostname for unit tests. Real deployment server
+    // addresses are supplied at runtime through --server and are never
+    // committed to this repository.
+    const char TestCdnServer[] = "cdn.example.test";
+
     struct ExpectedCdnOperation
     {
         const char* patchId;
@@ -62,7 +68,7 @@ namespace
             ExpectedP007FileOffset,
             ExpectedP007Footprint,
             "http://WOW-CDN.FSTORM.EU/versions/35662",
-            "http://100.123.39.121:80/versions/35662"
+            "http://cdn.example.test/versions/35662"
         },
         {
             "P008",
@@ -70,7 +76,7 @@ namespace
             ExpectedP008FileOffset,
             ExpectedP008Footprint,
             "http://WOW-CDN.FSTORM.EU/cdns/35662",
-            "http://100.123.39.121:80/cdns/35662"
+            "http://cdn.example.test/cdns/35662"
         }
     };
 
@@ -78,6 +84,13 @@ namespace
     {
         const std::string value(text);
         return std::vector<uint8_t>(value.begin(), value.end());
+    }
+
+    std::vector<uint8_t> paddedBytes(const char* text, size_t footprint)
+    {
+        std::vector<uint8_t> bytes = toBytes(text);
+        bytes.resize(footprint, 0x00);
+        return bytes;
     }
 
     const CatalogEntry* findEntry(
@@ -97,7 +110,7 @@ namespace
     bool testP006PresentInCatalog()
     {
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
 
         const CatalogEntry* entry = findEntry(entries, "P006");
 
@@ -118,9 +131,9 @@ namespace
     bool testCatalogEvidenceMatchesOperations()
     {
         const std::vector<PatchOperation> operations =
-            verifiedPatchCatalog();
+            verifiedPatchCatalog(TestCdnServer);
         const std::vector<PatchEvidence> evidence =
-            verifiedPatchEvidenceCatalog();
+            verifiedPatchEvidenceCatalog(TestCdnServer);
 
         PatchEvidenceError error = PatchEvidenceError::None;
         size_t failedIndex = static_cast<size_t>(-1);
@@ -135,7 +148,7 @@ namespace
     bool testP006OriginalBytesExact()
     {
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
         const CatalogEntry* entry = findEntry(entries, "P006");
 
         if (entry == nullptr)
@@ -149,7 +162,7 @@ namespace
     bool testP006ReplacementBytesExact()
     {
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
         const CatalogEntry* entry = findEntry(entries, "P006");
 
         if (entry == nullptr)
@@ -163,7 +176,7 @@ namespace
     bool testP006SingleTrailingBackslash()
     {
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
         const CatalogEntry* entry = findEntry(entries, "P006");
 
         if (entry == nullptr)
@@ -185,7 +198,7 @@ namespace
     bool testP006LengthsIdentical()
     {
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
         const CatalogEntry* entry = findEntry(entries, "P006");
 
         if (entry == nullptr)
@@ -206,7 +219,7 @@ namespace
     bool testTerminationAndPaddingConvention()
     {
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
 
         const CatalogEntry* p006 = findEntry(entries, "P006");
         const CatalogEntry* p004 = findEntry(entries, "P004");
@@ -250,7 +263,7 @@ namespace
     bool testP004EntryUnchanged()
     {
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
         const CatalogEntry* entry = findEntry(entries, "P004");
 
         if (entry == nullptr)
@@ -317,7 +330,7 @@ namespace
             return false;
 
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
         const CatalogEntry* entry = findEntry(entries, "P006");
 
         if (entry == nullptr)
@@ -349,7 +362,7 @@ namespace
             return false;
 
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
         const CatalogEntry* entry = findEntry(entries, "P006");
 
         if (entry == nullptr)
@@ -423,7 +436,7 @@ namespace
             return false;
 
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
         const CatalogEntry* entry = findEntry(entries, "P006");
 
         if (entry == nullptr)
@@ -463,7 +476,7 @@ namespace
     bool testCdnEntriesHaveExactVerifiedBytes()
     {
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
 
         for (size_t i = 0; i < 2; ++i)
         {
@@ -483,7 +496,7 @@ namespace
             const std::vector<uint8_t> expectedOriginal =
                 toBytes(expected.original);
             const std::vector<uint8_t> expectedReplacement =
-                toBytes(expected.replacement);
+                paddedBytes(expected.replacement, expected.footprint);
 
             if (expectedOriginal.size() != expected.footprint ||
                 expectedReplacement.size() != expected.footprint)
@@ -495,12 +508,22 @@ namespace
                 entry->evidence.replacementBytes != expectedReplacement)
                 return false;
 
-            // Same-length, ASCII-only replacements with no embedded
-            // terminators: the on-disk NUL after each field is preserved.
+            // The URL occupies a prefix; the remainder is NUL padding up to
+            // the untouched on-disk terminator.
+            const size_t urlLength =
+                std::string(expected.replacement).size();
+
             for (size_t j = 0; j < expectedReplacement.size(); ++j)
             {
-                if (expectedReplacement[j] == 0x00)
+                if (j < urlLength)
+                {
+                    if (expectedReplacement[j] == 0x00)
+                        return false;
+                }
+                else if (expectedReplacement[j] != 0x00)
+                {
                     return false;
+                }
             }
         }
 
@@ -516,6 +539,138 @@ namespace
             return false;
 
         return cdns.fileOffset + cdns.footprint <= ExpectedP004FileOffset;
+    }
+
+    bool testCdnServerValidationAndUrlConstruction()
+    {
+        std::string error;
+
+        if (cdnServerMaxLength() != 17)
+            return false;
+
+        if (!validateCdnServer(TestCdnServer, error) || !error.empty())
+            return false;
+
+        if (!validateCdnServer("cdn.example:8080", error))
+            return false;
+
+        // 17-character authority fits the longer versions URL exactly;
+        // an 18th character must be rejected by the derived limit.
+        if (!validateCdnServer("cdn.example.tests", error))
+            return false;
+
+        error.clear();
+
+        if (validateCdnServer("cdn.example.testsx", error) ||
+            error.find("/versions/35662") == std::string::npos)
+            return false;
+
+        if (normalizedCdnServerEndpoint(TestCdnServer) !=
+                "cdn.example.test:80" ||
+            normalizedCdnServerEndpoint("cdn.example:8080") !=
+                "cdn.example:8080")
+            return false;
+
+        const std::vector<uint8_t> maximumVersions =
+            makeP007ReplacementBytes("cdn.example.tests");
+        const std::vector<uint8_t> maximumCdns =
+            makeP008ReplacementBytes("cdn.example.tests");
+
+        if (maximumVersions.size() != ExpectedP007Footprint ||
+            maximumCdns.size() != ExpectedP008Footprint ||
+            maximumVersions.back() == 0x00 ||
+            maximumCdns.back() == 0x00)
+            return false;
+
+        // 17 characters including an explicit port must also fit exactly.
+        if (!validateCdnServer("cdn.example.co:80", error))
+            return false;
+
+        const std::vector<uint8_t> portMaximumVersions =
+            makeP007ReplacementBytes("cdn.example.co:80");
+        const std::vector<uint8_t> portMaximumCdns =
+            makeP008ReplacementBytes("cdn.example.co:80");
+
+        if (portMaximumVersions.size() != ExpectedP007Footprint ||
+            portMaximumCdns.size() != ExpectedP008Footprint ||
+            portMaximumVersions.back() == 0x00 ||
+            portMaximumCdns.back() == 0x00)
+            return false;
+
+        const std::vector<uint8_t> versions =
+            makeP007ReplacementBytes(TestCdnServer);
+        const std::vector<uint8_t> cdns =
+            makeP008ReplacementBytes(TestCdnServer);
+
+        if (versions.size() != ExpectedP007Footprint ||
+            cdns.size() != ExpectedP008Footprint)
+            return false;
+
+        const std::vector<uint8_t> versionsText =
+            toBytes("http://cdn.example.test/versions/35662");
+        const std::vector<uint8_t> cdnsText =
+            toBytes("http://cdn.example.test/cdns/35662");
+
+        if (!std::equal(
+                versionsText.begin(), versionsText.end(),
+                versions.begin()) ||
+            !std::equal(cdnsText.begin(), cdnsText.end(), cdns.begin()))
+            return false;
+
+        for (size_t i = versionsText.size(); i < versions.size(); ++i)
+        {
+            if (versions[i] != 0x00)
+                return false;
+        }
+
+        for (size_t i = cdnsText.size(); i < cdns.size(); ++i)
+        {
+            if (cdns[i] != 0x00)
+                return false;
+        }
+
+        const std::vector<uint8_t> portVersions =
+            makeP007ReplacementBytes("cdn.example:8080");
+        const std::vector<uint8_t> portVersionsText =
+            toBytes("http://cdn.example:8080/versions/35662");
+
+        if (portVersions.size() != ExpectedP007Footprint ||
+            !std::equal(
+                portVersionsText.begin(), portVersionsText.end(),
+                portVersions.begin()))
+            return false;
+
+        const char* const invalidServers[] =
+        {
+            "",
+            "http://cdn.example.test",
+            "cdn.example.test/path",
+            "cdn.example.test:",
+            "cdn:0",
+            "cdn:70000",
+            "cdn:abc",
+            "cdn_example",
+            "-cdn.example",
+            ".cdn.example",
+            "this-authority-is-too-long",
+            "cdn.example.testsx"
+        };
+
+        for (size_t i = 0;
+            i < sizeof(invalidServers) / sizeof(invalidServers[0]); ++i)
+        {
+            error.clear();
+
+            if (validateCdnServer(invalidServers[i], error) ||
+                error.empty())
+                return false;
+
+            if (!makeP007ReplacementBytes(invalidServers[i]).empty() ||
+                !makeP008ReplacementBytes(invalidServers[i]).empty())
+                return false;
+        }
+
+        return true;
     }
 
     struct CdnFixtureEnvironment
@@ -581,7 +736,7 @@ namespace
             return false;
 
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
 
         for (size_t i = 0; i < 2; ++i)
         {
@@ -636,7 +791,7 @@ namespace
                 return false;
 
             const std::vector<uint8_t> replacement =
-                toBytes(expected.replacement);
+                paddedBytes(expected.replacement, expected.footprint);
 
             // Full-image containment check, not merely a field check:
             // only this operation's range may differ. This also proves
@@ -675,7 +830,7 @@ namespace
             return false;
 
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
 
         for (size_t i = 0; i < 2; ++i)
         {
@@ -759,6 +914,7 @@ int main()
         runTest("P006 application changes only target range", testP006ApplicationChangesOnlyTargetRange),
         runTest("Modified P006 original rejected", testModifiedP006OriginalRejected),
         runTest("P007/P008 exact verified bytes and independent ranges", testCdnEntriesHaveExactVerifiedBytes),
+        runTest("Runtime server validation and CDN URL construction", testCdnServerValidationAndUrlConstruction),
         runTest("P007/P008 apply independently and preserve neighbors", testCdnOperationsApplyIndependentlyAndPreserveNeighbors),
         runTest("Modified P007/P008 originals rejected", testModifiedCdnOriginalsAreRejected)
     };

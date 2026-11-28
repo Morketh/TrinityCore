@@ -29,7 +29,10 @@ namespace
     // reconstruction of the fixture bytes; the Windows build must produce
     // the identical value.
     const char* const ExpectedFixtureDigest =
-        "af58913fee9847b981dcbb4db45fba3c26ba9e86945a71765c87bcd6290c244b";
+        "ed81698543fad5a65430b903d0899c3c1de0214fedc961bdfa59d8e4d1cdfca9";
+
+    // Documentation-only hostname; production addresses are runtime input.
+    const char* const TestCdnServer = "cdn.example.test";
 
     const size_t P004FileOffset = 0x2372408;
     const size_t P006FileOffset = 0x22DD008;
@@ -42,7 +45,7 @@ namespace
             tests::makeBfa35662Fixture();
 
         const std::vector<CatalogEntry> entries =
-            verifiedPatchCatalogEntries();
+            verifiedPatchCatalogEntries(TestCdnServer);
 
         if (entries.size() != 4)
             return false;
