@@ -8,6 +8,31 @@ This tool is fully independent of `../bfa_client_builder`: separate
 target, separate sources, no shared library, no runtime dependency
 in either direction. It contains no patch-application functionality.
 
+## Quick start
+
+Build the production tool through TrinityCore from the repository root:
+
+    cmake -S . -B build -DTOOLS=1 -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --parallel 4 --target bfa_cdn_downloader
+
+Resolve and report the NGDP plan using only a supplied executable:
+
+    ./build/src/tools/bfa_cdn_downloader/bfa_cdn_downloader \
+      --exe /home/admiral/bfa35662-Wow.exe \
+      --output ./cdn_assets --dry-run --verbose
+
+Download a bounded, verified sample before attempting a full acquisition:
+
+    ./build/src/tools/bfa_cdn_downloader/bfa_cdn_downloader \
+      --exe /home/admiral/bfa35662-Wow.exe \
+      --output ./cdn_assets --with-archives=1 --allow-missing
+
+Dry-run mode still fetches the small versions/cdns/config files needed
+to resolve the plan; it does not download metadata payloads or archives.
+The supplied executable is inspected statically and is never executed.
+An installed client directory is not required. Use the same command with
+a P007/P008-patched executable when your self-hosted endpoints are live.
+
 ## Usage
 
     bfa_cdn_downloader --exe /path/to/Wow.exe [options]
@@ -163,13 +188,19 @@ executable identity.
 Production builds use the TrinityCore CMake hierarchy (TOOLS=ON):
 
     cmake -S . -B build -DTOOLS=1
-    cmake --build build --target bfa_cdn_downloader
+    cmake --build build --parallel 4 --target bfa_cdn_downloader
 
-Standalone (this directory):
+The in-tree executable is
+`build/src/tools/bfa_cdn_downloader/bfa_cdn_downloader`.
 
-    cmake -S . -B build -DBFA_DOWNLOADER_TESTS=ON
-    cmake --build build -j
+Standalone from this directory (tests enabled):
+
+    cmake -S . -B build -DBFA_DOWNLOADER_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --parallel 4
     ctest --test-dir build --output-on-failure   # unit suite
+    bash tests/run_downloader_tests.sh           # unit + integration
+
+The standalone executable is `build/bfa_cdn_downloader`.
 
 Requirements: C++11 compiler; OpenSSL (libssl + libcrypto) - on
 Windows static libcrypto/libssl plus ws2_32, crypt32, bcrypt,
@@ -178,6 +209,22 @@ self-contained HTTP/1.1 implementation over OpenSSL TLS and native
 sockets (POSIX sockets / Winsock2), with timeouts, redirects,
 chunked decoding, and range support; no POSIX emulation layer is
 used on Windows.
+
+For a mingw-w64 cross-build from Linux, the sibling builder's toolchain
+file can be reused (run from this directory):
+
+    cmake -S . -B build-windows \
+      -DCMAKE_TOOLCHAIN_FILE=../bfa_client_builder/cmake/mingw-w64-x86_64.cmake \
+      -DBFA_DOWNLOADER_TESTS=ON \
+      -DOPENSSL_ROOT_DIR=$HOME/.local/opt/mingw-openssl \
+      -DOPENSSL_USE_STATIC_LIBS=ON \
+      -DCMAKE_CROSSCOMPILING_EMULATOR=/usr/bin/wine
+    cmake --build build-windows --parallel 4
+
+The integration suite needs the local Python fixture server; use
+`tests/run_downloader_tests.sh` on Linux for the complete orchestrated
+run. Wine/Windows integration runs must point the suite at that running
+fixture and Windows-style `Z:\\...` work paths.
 
 ## Tests
 
@@ -207,8 +254,8 @@ used on Windows.
   Development convenience - not part of production operation.
 
 Verified: Linux native (g++, ctest and script runner) and Windows
-(mingw-w64 cross-compiled binaries executed under wine: 34/34 unit
-and 7/7 integration).
+(mingw-w64 cross-compiled binaries executed under wine: 35/35 unit
+and 9/9 integration).
 
 ## Known limitations
 
