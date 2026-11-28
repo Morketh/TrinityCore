@@ -152,13 +152,15 @@ namespace bfa_cdn_downloader
         std::string actualChecksum;
         VerificationLevel verification;
         FileStatus status;
+        bool purgedFromCdn;
         std::string detail;
 
         ManifestFileEntry()
             : expectedSize(-1),
               actualSize(-1),
               verification(VerificationLevel::None),
-              status(FileStatus::DryRun)
+              status(FileStatus::DryRun),
+              purgedFromCdn(false)
         {
         }
     };

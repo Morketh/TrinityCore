@@ -16,6 +16,9 @@ namespace bfa_cdn_downloader
         size_t archiveCountTotal;
         size_t archiveCountPlanned;
         size_t archiveCountCompleted;
+        size_t patchArchiveCountTotal;
+        size_t patchArchiveCountPlanned;
+        size_t patchArchiveCountCompleted;
         unsigned long long metadataBytesExpected;
         unsigned long long archiveIndexBytesExpected;
         unsigned long long archiveBytesEstimated;
@@ -26,6 +29,9 @@ namespace bfa_cdn_downloader
               archiveCountTotal(0),
               archiveCountPlanned(0),
               archiveCountCompleted(0),
+              patchArchiveCountTotal(0),
+              patchArchiveCountPlanned(0),
+              patchArchiveCountCompleted(0),
               metadataBytesExpected(0),
               archiveIndexBytesExpected(0),
               archiveBytesEstimated(0)

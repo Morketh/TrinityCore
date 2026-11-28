@@ -154,7 +154,9 @@ namespace
         const std::string& exePath,
         const std::string& outputDirectory,
         bool dryRun,
-        ArchivePolicy archivePolicy)
+        ArchivePolicy archivePolicy,
+        bool allowMissing = false,
+        ArchivePolicy patchArchivePolicy = ArchivePolicy::None)
     {
         CliOptions options;
         options.exePath = exePath;
@@ -165,6 +167,9 @@ namespace
         options.timeoutSeconds = 15;
         options.archivePolicy = archivePolicy;
         options.maxArchives = 0;
+        options.allowMissing = allowMissing;
+        options.patchArchivePolicy = patchArchivePolicy;
+        options.maxPatchArchives = 0;
 
         SessionRun run;
         std::ostringstream logStream;
@@ -246,7 +251,8 @@ int main(int argc, char** argv)
             result.versions.buildId == "99999" &&
             result.buildConfig.buildName == "TEST-99999fixture" &&
             result.summary.metadataFilesPlanned == 5 &&
-            result.summary.archiveCountTotal == 3 &&
+            result.summary.archiveCountTotal == 4 &&
+            result.summary.patchArchiveCountTotal == 1 &&
             countStatus(result, FileStatus::Downloaded) == 0 &&
             rootEntry != nullptr &&
             rootEntry->status == FileStatus::DryRun &&
@@ -282,6 +288,23 @@ int main(int argc, char** argv)
             findFileEntry(result, "encoding");
         const ManifestFileEntry* root =
             findFileEntry(result, "root");
+        const ManifestFileEntry* sizeEntry =
+            findFileEntry(result, "size");
+        const ManifestFileEntry* fileIndex =
+            findFileEntry(result, "file-index");
+        const ManifestFileEntry* patchFileIndex =
+            findFileEntry(result, "patch-file-index");
+
+        bool sizeWarningFound = false;
+
+        for (size_t i = 0; i < result.warnings.size(); ++i)
+        {
+            if (result.warnings[i].find("size") != std::string::npos &&
+                result.warnings[i].find("purged") != std::string::npos)
+            {
+                sizeWarningFound = true;
+            }
+        }
 
         const std::string encodingRelative =
             "cdn/config/" +
@@ -310,17 +333,34 @@ int main(int argc, char** argv)
             root != nullptr &&
             root->status == FileStatus::Downloaded &&
             root->verification == VerificationLevel::BlteFrames &&
+            sizeEntry != nullptr &&
+            sizeEntry->status == FileStatus::Failed &&
+            sizeEntry->purgedFromCdn &&
+            sizeWarningFound &&
+            fileIndex != nullptr &&
+            fileIndex->status == FileStatus::Downloaded &&
+            fileIndex->verification ==
+                VerificationLevel::IndexStructure &&
+            fileIndex->actualSize ==
+                strtoll(info.at("file_index_size").c_str(),
+                    nullptr, 10) &&
+            patchFileIndex != nullptr &&
+            patchFileIndex->status == FileStatus::Failed &&
+            patchFileIndex->purgedFromCdn &&
             pathExists(output + "/" + encodingRelative) &&
-            result.summary.metadataFilesCompleted == 5 &&
+            result.summary.metadataFilesCompleted == 4 &&
             noTempFilesLeft(result, output) &&
             fileContains(output + "/manifest.json",
                 "\"status\": \"downloaded\"") &&
             fileContains(output + "/manifest.json",
-                "\"verification\": \"blte-frames\"");
+                "\"verification\": \"blte-frames\"") &&
+            fileContains(output + "/manifest.json",
+                "\"purged_from_cdn\": true");
 
         expect(ok,
             "Metadata downloads verify sizes, MD5 names, and BLTE "
-            "frames; manifest written");
+            "frames; purged objects warned not failed; loose "
+            "file-index verified; manifest written");
 
         if (!ok)
             std::cout << run.log << '\n';
@@ -340,10 +380,15 @@ int main(int argc, char** argv)
             result.exitCode == 0 &&
             countStatus(result, FileStatus::SkippedExisting) >= 7 &&
             countStatus(result, FileStatus::Downloaded) == 0 &&
-            countStatus(result, FileStatus::Failed) == 0;
+            countStatus(result, FileStatus::Failed) == 2 &&
+            findFileEntry(result, "size") != nullptr &&
+            findFileEntry(result, "size")->purgedFromCdn &&
+            findFileEntry(result, "patch-file-index") != nullptr &&
+            findFileEntry(result, "patch-file-index")->purgedFromCdn;
 
         expect(ok,
-            "Second run revalidates existing files and skips them");
+            "Second run revalidates existing files and skips them; "
+            "purged metadata stays a soft warning");
 
         if (!ok)
             std::cout << run.log << '\n';
@@ -419,6 +464,9 @@ int main(int argc, char** argv)
         const ManifestFileEntry* truncIndex =
             findFileEntry(result,
                 "archive-index-" + info.at("trunc_archive_name"));
+        const ManifestFileEntry* purgedIndex =
+            findFileEntry(result,
+                "archive-index-" + info.at("purged_archive_name"));
 
         bool ok = run.ran &&
             result.exitCode == 1 &&
@@ -437,6 +485,9 @@ int main(int argc, char** argv)
             emptyIndex->status == FileStatus::Failed &&
             truncIndex != nullptr &&
             truncIndex->status == FileStatus::Failed &&
+            purgedIndex != nullptr &&
+            purgedIndex->status == FileStatus::Failed &&
+            purgedIndex->purgedFromCdn &&
             noTempFilesLeft(result, output) &&
             fileContains(output + "/manifest.json",
                 "\"status\": \"failed\"");
@@ -480,6 +531,83 @@ int main(int argc, char** argv)
         expect(!run.ran && !run.result.discoverySucceeded &&
             !pathExists(workDirectory + "/never/manifest.json"),
             "Executable without CDN endpoints fails discovery");
+    }
+
+    // ---------------------------------------------------------
+    // Test 7: --allow-missing softens only 404-purged objects;
+    // fake-empty-200 and truncated responses stay hard failures.
+    // ---------------------------------------------------------
+    {
+        const std::string output = workDirectory + "/arch-missing";
+        const SessionRun run = runSession(
+            exePath, output, false, ArchivePolicy::All, true);
+
+        const SessionResult& result = run.result;
+
+        const ManifestFileEntry* purgedIndex =
+            findFileEntry(result,
+                "archive-index-" + info.at("purged_archive_name"));
+        const ManifestFileEntry* emptyIndex =
+            findFileEntry(result,
+                "archive-index-" + info.at("empty_archive_name"));
+
+        // 404-purged archive index: soft under --allow-missing.
+        // Empty-200 archive index: content failure, still hard.
+        bool ok = run.ran &&
+            result.exitCode == 1 &&
+            purgedIndex != nullptr &&
+            purgedIndex->purgedFromCdn &&
+            emptyIndex != nullptr &&
+            emptyIndex->status == FileStatus::Failed &&
+            !emptyIndex->purgedFromCdn;
+
+        expect(ok,
+            "--allow-missing softens 404 purges only; corrupt "
+            "responses still fail the session");
+
+        if (!ok)
+            std::cout << run.log << '\n';
+    }
+
+    // ---------------------------------------------------------
+    // Test 8: patch archives download and verify end-to-end;
+    // soft purges keep the exit code at 0.
+    // ---------------------------------------------------------
+    {
+        const std::string output = workDirectory + "/patcharch";
+        const SessionRun run = runSession(
+            exePath, output, false, ArchivePolicy::None, false,
+            ArchivePolicy::All);
+
+        const SessionResult& result = run.result;
+
+        const std::string patchName = info.at("patch_archive_name");
+        const ManifestFileEntry* patchArchive =
+            findFileEntry(result, "patch-archive-" + patchName);
+        const ManifestFileEntry* patchIndex =
+            findFileEntry(result, "patch-archive-index-" + patchName);
+
+        bool ok = run.ran &&
+            result.exitCode == 0 &&
+            patchIndex != nullptr &&
+            patchIndex->status == FileStatus::Downloaded &&
+            patchIndex->verification ==
+                VerificationLevel::IndexStructure &&
+            patchArchive != nullptr &&
+            patchArchive->status == FileStatus::Downloaded &&
+            patchArchive->verification ==
+                VerificationLevel::ArchiveFragments &&
+            patchArchive->actualSize ==
+                strtoll(info.at("patch_archive_size").c_str(),
+                    nullptr, 10) &&
+            result.summary.patchArchiveCountCompleted == 1;
+
+        expect(ok,
+            "Patch archives download with index + fragment "
+            "verification; purged loose objects keep exit code 0");
+
+        if (!ok)
+            std::cout << run.log << '\n';
     }
 
     std::cout << "\nPassed: " << passedCount

@@ -42,11 +42,14 @@ def make_blte(payload: bytes) -> bytes:
     return header + chunk_info + raw
 
 
-def make_archive_index(entries):
-    """entries: list of (key16, size, offset). One 4KB block layout."""
+def make_archive_index(entries, offset_bytes=4):
+    """entries: list of (key16, size[, offset]). 4KB block layout.
+
+    offset_bytes=0 builds a loose file-index (no archive offsets),
+    matching the production loose-index format.
+    """
     key_bytes = 16
     size_bytes = 4
-    offset_bytes = 4
     entry_size = key_bytes + size_bytes + offset_bytes
     block_size = 4096
     entries_per_block = block_size // entry_size
@@ -61,10 +64,12 @@ def make_archive_index(entries):
         last_key = None
         count = 0
         while idx < len(entries) and count < entries_per_block:
-            key, size, offset = entries[idx]
+            entry = entries[idx]
+            key, size = entry[0], entry[1]
             block += key
             block += size.to_bytes(size_bytes, "big")
-            block += offset.to_bytes(offset_bytes, "big")
+            if offset_bytes > 0:
+                block += entry[2].to_bytes(offset_bytes, "big")
             last_key = key
             idx += 1
             count += 1
@@ -107,19 +112,22 @@ def generate_tree(fixdir: str, port: int):
     encoding_payload = b"fixture-encoding-payload-" + b"E" * 75
     install_payload = b"fixture-install-payload-" + b"I" * 25
     download_payload = b"fixture-download-payload-" + b"D" * 23
-    size_payload = b"fixture-size-payload-" + b"S" * 29
 
     root_file = make_blte(root_payload)
     encoding_file = make_blte(encoding_payload)
     install_file = make_blte(install_payload)
     download_file = make_blte(download_payload)
-    size_file = make_blte(size_payload)
 
     root_hash = md5hex(root_file)
     encoding_hash = md5hex(encoding_file)
     install_hash = md5hex(install_file)
     download_hash = md5hex(download_file)
-    size_hash = md5hex(size_file)
+
+    # Purged metadata object: referenced by the build config but
+    # deliberately never stored, so every fetch attempt 404s. The
+    # downloader must record this as a purge warning, not a failure.
+    purged_metadata_hash = "6e" * 16
+    purged_metadata_size = 7000
 
     # Healthy archive: two BLTE fragments.
     frag1 = make_blte(b"fragment-one-" + b"A" * 51)
@@ -132,6 +140,23 @@ def generate_tree(fixdir: str, port: int):
         (key2, len(frag2), len(frag1)),
     ])
     archive_name = md5hex(index_data[-0x1C:])
+
+    # Healthy patch archive: one BLTE fragment.
+    pfrag = make_blte(b"patch-fragment-" + b"P" * 33)
+    patch_archive = pfrag
+    pkey = bytes(range(32, 48))
+    patch_index_data = make_archive_index([(pkey, len(pfrag), 0)])
+    patch_archive_name = md5hex(patch_index_data[-0x1C:])
+
+    # Loose file-index (offset_bytes=0), stored under its naming
+    # chain hash MD5(footer).
+    file_index_data = make_archive_index(
+        [(key1, len(frag1)), (key2, len(frag2))], offset_bytes=0)
+    file_index_hash = md5hex(file_index_data[-0x1C:])
+
+    # Purged objects: referenced but never stored.
+    purged_archive_name = "4f" + "2" * 30
+    purged_file_index_hash = "5a" * 16
 
     # Failure-mode archives: names chosen by prefix; the server
     # never returns valid content for these.
@@ -147,8 +172,8 @@ def generate_tree(fixdir: str, port: int):
         f"install-size = {len(install_file)}\r\n"
         f"download = {download_hash}\r\n"
         f"download-size = {len(download_file)}\r\n"
-        f"size = {size_hash}\r\n"
-        f"size-size = {len(size_file)}\r\n"
+        f"size = {purged_metadata_hash}\r\n"
+        f"size-size = {purged_metadata_size}\r\n"
         "build-name = TEST-99999fixture\r\n"
         "build-uid = test\r\n"
         "build-product = Fixture\r\n"
@@ -157,8 +182,16 @@ def generate_tree(fixdir: str, port: int):
 
     cdn_config = (
         "# CDN Configuration\r\n"
-        f"archives = {archive_name} {empty_archive_name} {trunc_archive_name}\r\n"
-        f"archives-index-size = {len(index_data)} {len(index_data)} {len(index_data)}\r\n"
+        f"archives = {archive_name} {empty_archive_name} "
+        f"{trunc_archive_name} {purged_archive_name}\r\n"
+        f"archives-index-size = {len(index_data)} {len(index_data)} "
+        f"{len(index_data)} {len(index_data)}\r\n"
+        f"patch-archives = {patch_archive_name}\r\n"
+        f"patch-archives-index-size = {len(patch_index_data)}\r\n"
+        f"file-index = {file_index_hash}\r\n"
+        f"file-index-size = {len(file_index_data)}\r\n"
+        f"patch-file-index = {purged_file_index_hash}\r\n"
+        f"patch-file-index-size = 4242\r\n"
     ).encode()
     cdn_config_hash = md5hex(cdn_config)
 
@@ -193,11 +226,18 @@ def generate_tree(fixdir: str, port: int):
     store(f"config/{encoding_hash}", encoding_file)
     store(f"config/{install_hash}", install_file)
     store(f"config/{download_hash}", download_file)
-    store(f"config/{size_hash}", size_file)
     store(f"data/{archive_name}", archive)
     store(f"data/{archive_name}.index", index_data)
     store(f"data/{trunc_archive_name}", archive)
     store(f"data/{trunc_archive_name}.index", index_data)
+    # The ee* objects must EXIST so the handler's fake-empty-200 mode
+    # applies (a missing file would 404 and test the purge path
+    # instead). The server answers 200 with a zero-length body.
+    store(f"data/{empty_archive_name}", archive)
+    store(f"data/{empty_archive_name}.index", index_data)
+    store(f"data/{patch_archive_name}", patch_archive)
+    store(f"data/{patch_archive_name}.index", patch_index_data)
+    store(f"data/{file_index_hash}", file_index_data)
 
     info.update({
         "port": str(port),
@@ -208,12 +248,19 @@ def generate_tree(fixdir: str, port: int):
         "encoding_size": str(len(encoding_file)),
         "install_hash": install_hash,
         "download_hash": download_hash,
-        "size_hash": size_hash,
+        "purged_metadata_hash": purged_metadata_hash,
         "archive_name": archive_name,
         "archive_size": str(len(archive)),
         "archive_index_size": str(len(index_data)),
         "empty_archive_name": empty_archive_name,
         "trunc_archive_name": trunc_archive_name,
+        "purged_archive_name": purged_archive_name,
+        "patch_archive_name": patch_archive_name,
+        "patch_archive_size": str(len(patch_archive)),
+        "patch_archive_index_size": str(len(patch_index_data)),
+        "file_index_hash": file_index_hash,
+        "file_index_size": str(len(file_index_data)),
+        "purged_file_index_hash": purged_file_index_hash,
     })
 
     with open(os.path.join(fixdir, "generation_info.txt"), "w") as out:

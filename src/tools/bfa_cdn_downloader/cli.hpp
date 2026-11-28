@@ -20,9 +20,12 @@ namespace bfa_cdn_downloader
         bool dryRun;
         bool verbose;
         bool allowInsecureTls;
+        bool allowMissing;
         int timeoutSeconds;
         ArchivePolicy archivePolicy;
         size_t maxArchives;
+        ArchivePolicy patchArchivePolicy;
+        size_t maxPatchArchives;
 
         CliOptions()
             : outputDirectory("bfa_cdn_output"),
@@ -30,9 +33,12 @@ namespace bfa_cdn_downloader
               dryRun(false),
               verbose(false),
               allowInsecureTls(false),
+              allowMissing(false),
               timeoutSeconds(30),
               archivePolicy(ArchivePolicy::None),
-              maxArchives(0)
+              maxArchives(0),
+              patchArchivePolicy(ArchivePolicy::None),
+              maxPatchArchives(0)
         {
         }
     };

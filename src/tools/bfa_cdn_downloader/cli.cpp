@@ -76,6 +76,12 @@ namespace bfa_cdn_downloader
         usage += "  --with-archives[=N|all] Also download data archives and\n";
         usage += "                          their indices (default: metadata\n";
         usage += "                          only; N limits the archive count).\n";
+        usage += "  --with-patch-archives[=N|all]\n";
+        usage += "                          Also download patch archives and\n";
+        usage += "                          their indices (default: off).\n";
+        usage += "  --allow-missing         Treat objects purged from the CDN\n";
+        usage += "                          (HTTP 404 on every candidate host)\n";
+        usage += "                          as warnings instead of failures.\n";
         usage += "  --timeout <seconds>     Network timeout (default: 30).\n";
         usage += "  --allow-insecure-tls    Accept unverifiable TLS certs\n";
         usage += "                          (off by default; recorded in the\n";
@@ -178,6 +184,51 @@ namespace bfa_cdn_downloader
             if (argument == "--with-archives")
             {
                 optionsOut.archivePolicy = ArchivePolicy::All;
+                continue;
+            }
+
+            if (argument == "--allow-missing")
+            {
+                optionsOut.allowMissing = true;
+                continue;
+            }
+
+            if (argument == "--with-patch-archives")
+            {
+                optionsOut.patchArchivePolicy = ArchivePolicy::All;
+                continue;
+            }
+
+            const std::string patchArchivesPrefix =
+                "--with-patch-archives=";
+
+            if (argument.compare(
+                    0, patchArchivesPrefix.size(),
+                    patchArchivesPrefix) == 0)
+            {
+                const std::string value =
+                    argument.substr(patchArchivesPrefix.size());
+
+                if (value == "all")
+                {
+                    optionsOut.patchArchivePolicy =
+                        ArchivePolicy::All;
+                    continue;
+                }
+
+                size_t count = 0;
+
+                if (!parseSize(value, count) || count == 0)
+                {
+                    errorOut =
+                        "--with-patch-archives expects a positive "
+                        "count or 'all'";
+                    return CliParseResult::Error;
+                }
+
+                optionsOut.patchArchivePolicy =
+                    ArchivePolicy::Limited;
+                optionsOut.maxPatchArchives = count;
                 continue;
             }
 

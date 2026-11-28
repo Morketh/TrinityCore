@@ -876,6 +876,50 @@ namespace
             badResult == CliParseResult::Error,
             "CLI rejects missing/unknown/bad arguments and --help");
 
+        // New flags: --allow-missing and --with-patch-archives.
+        char* newFlags[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--allow-missing"),
+            const_cast<char*>("--with-patch-archives=all"),
+            const_cast<char*>("--with-archives")
+        };
+        CliOptions options8;
+        const CliParseResult newFlagsResult =
+            parseCliOptions(6, newFlags, options8, error);
+
+        char* limitedPatch[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--with-patch-archives=3")
+        };
+        CliOptions options9;
+        const CliParseResult limitedPatchResult =
+            parseCliOptions(4, limitedPatch, options9, error);
+
+        char* badPatch[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--with-patch-archives=zero")
+        };
+        CliOptions options10;
+        const CliParseResult badPatchResult =
+            parseCliOptions(4, badPatch, options10, error);
+
+        expect(newFlagsResult == CliParseResult::Ok &&
+            options8.allowMissing &&
+            options8.patchArchivePolicy == ArchivePolicy::All &&
+            options8.archivePolicy == ArchivePolicy::All &&
+            limitedPatchResult == CliParseResult::Ok &&
+            options9.patchArchivePolicy == ArchivePolicy::Limited &&
+            options9.maxPatchArchives == 3 &&
+            !options9.allowMissing &&
+            badPatchResult == CliParseResult::Error,
+            "CLI parses --allow-missing and --with-patch-archives");
+
         for (size_t i = 0; i < count; ++i)
             delete[] argvStorage[i];
     }

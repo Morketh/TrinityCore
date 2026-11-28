@@ -22,6 +22,15 @@ in either direction. It contains no patch-application functionality.
                             fetched, since they define the plan).
     --with-archives[=N|all] Also download data archives and their
                             indices. Default: metadata only.
+    --with-patch-archives[=N|all]
+                            Also download patch archives and their
+                            indices. Default: off.
+    --allow-missing         Treat objects purged from the CDN (HTTP
+                            404 on every candidate host) as warnings
+                            instead of failures. Corruption-style
+                            failures (fake empty 200, truncated
+                            bodies, checksum mismatches) always fail
+                            the session regardless of this flag.
     --timeout <seconds>     Network timeout (default: 30).
     --allow-insecure-tls    Accept unverifiable TLS certificates
                             (off by default; use is recorded).
@@ -62,24 +71,47 @@ the versions table or the session fails.
    (`WOW-35662patch8.3.7_Retail`, uid `wow`).
 5. CDN config yields the archive list with per-archive index sizes.
 6. Metadata files are fetched from the config path (with a data-path
-   fallback) and verified against their authoritative sizes and
-   BLTE frame checksums.
-7. Per archive: the `.index` file is fetched (exact size from the
-   CDN config) and structurally verified - per-block MD5s from the
+   fallback across all CDN hosts) and verified against their
+   authoritative sizes and BLTE frame checksums. Loose metadata
+   objects (root/encoding/install/download/size) are commonly
+   purged from private CDNs - the real client never fetches them
+   loose because they live inside the archives. A purge (404 on
+   every candidate host/path) is recorded as a prominent warning
+   and a `purged_from_cdn` manifest entry, not a session failure.
+7. Loose file indices (`file-index`, `patch-file-index`) are fetched
+   from the data path and structurally verified like archive
+   indices; purges are handled as above.
+8. Per archive (data and, when requested, patch): the `.index` file
+   is fetched and structurally verified - per-block MD5s from the
    TOC, the footer checksum, and the naming chain
    MD5(index footer) == archive name (format verified against all
-   719 index files of a real build-35662 installation). The index
+   719 index files of a real build-35662 installation). The
+   config-listed index size is ADVISORY: live CDNs serve index
+   revisions whose byte size differs from `archives-index-size`
+   (observed: config lists 135988, the CDN serves 131868, and the
+   real client fetched exactly those 131868 bytes in a first-startup
+   packet capture). Structural verification is authoritative; a
+   size divergence is recorded as a warning. The verified index
    then yields the exact archive size (max fragment end) and every
    fragment offset; the archive is downloaded and each indexed
    fragment is spot-checked for the BLTE magic.
 
-Known live-CDN state (checked at implementation time): the
-Firestorm metadata plane (versions, cdns, config files) is alive;
-its data plane (encoding/root/archives/indices) returns 404 on the
-content host and fake empty HTTP-200 responses on the front-end
-host. The downloader treats an empty or short body with a 200
-status as a failure - HTTP success is never accepted as proof of
-valid content.
+Live-CDN state (Firestorm, verified by first-startup packet capture
+and live probing): the deployment splits content classes across
+hosts - `51.210.255.148:83` serves the config plane
+(`/tpr/wow/config/...`) and `51.210.255.146:80` serves the data
+plane (`/tpr/wow/data/...`: archive indices, archives, loose file
+indices). The real client discovers this split itself (its HEAD
+probe for config on the data host returns 404); this downloader
+simply tries every TSV host for every URL class. Loose metadata
+objects (encoding, root, ...) and some archive indices have been
+purged from the CDN (HTTP 404); archives, indices, and config files
+download and verify normally. The hostname root
+(`http://WOW-CDN.FSTORM.EU/` without host/port/path from the TSV) is
+a PHP front end answering every request with an empty HTTP 200; it
+is deliberately NOT used as a fallback host, and empty bodies are
+rejected at the attempt level regardless - HTTP success is never
+accepted as proof of valid content.
 
 ## Integrity guarantees
 
@@ -114,15 +146,17 @@ stored file name remains its authoritative identifier.
 ## Manifest
 
 `manifest.json` records: manifest version, UTC timestamp, dry-run
-flag, source executable SHA-256 and size, discovery evidence
-(endpoint URLs with file offsets, build id, legacy-template flag),
-build identity (region, build id, versions name, build name/uid/
-product, product config, config hashes), CDN hosts/path, an asset
-summary (planned/completed counts and byte estimates), per-file
-entries (logical name, CDN URL, relative output path, expected and
-actual sizes, expected and actual checksums, verification level,
-status, detail), warnings, and unresolved items. No secrets and no
-machine-specific paths beyond the recorded executable identity.
+flag, session exit code, source executable SHA-256 and size,
+discovery evidence (endpoint URLs with file offsets, build id,
+legacy-template flag), build identity (region, build id, versions
+name, build name/uid/product, product config, config hashes), CDN
+hosts/path, an asset summary (planned/completed counts including
+patch archives, and byte estimates), per-file entries (logical
+name, CDN URL, relative output path, expected and actual sizes,
+expected and actual checksums, verification level, status,
+`purged_from_cdn` flag, detail), warnings, and unresolved items. No
+secrets and no machine-specific paths beyond the recorded
+executable identity.
 
 ## Building
 
@@ -147,23 +181,27 @@ used on Windows.
 
 ## Tests
 
-- `tests/unit_tests.cpp` (34 tests): discovery (planted, missing,
+- `tests/unit_tests.cpp` (35 tests): discovery (planted, missing,
   malformed, mismatched build ids, legacy template), URL parsing and
   rejection, versions/cdns TSV parsing with live captured data,
   key=value config parsing and relationship validation, BLTE
   verification (valid, corrupted frame, size mismatch), archive
   index parsing and naming verification (synthetic, real-format),
   MD5/SHA-256 test vectors, manifest rendering and escaping, CLI
-  argument validation, file backend primitives.
-- `tests/integration_tests.cpp` (7 tests) driven by
+  argument validation (including `--allow-missing` and
+  `--with-patch-archives`), file backend primitives.
+- `tests/integration_tests.cpp` (9 tests) driven by
   `tests/fixture_server.py`: a controlled local HTTP CDN with a
-  generated NGDP tree (real MD5 naming, BLTE metadata, a
-  structurally valid archive index and archive), plus failure
-  endpoints - fake empty HTTP 200 and mid-body connection drops.
-  Covers dry-run behavior, verified downloads, skip/revalidate,
-  corrupted-file re-download, archive verification, no partial
-  publication, and temp-file cleanup. No live CDN and no game
-  process involved.
+  generated NGDP tree (real MD5 naming, BLTE metadata, structurally
+  valid archive/patch-archive indices with the MD5(footer)==name
+  chain, a loose file-index using the production offsetBytes=0
+  layout), plus failure endpoints - fake empty HTTP 200, mid-body
+  connection drops, and purged (404) objects. Covers dry-run
+  behavior, verified downloads, purge-is-soft semantics,
+  `--allow-missing` hard/soft discrimination, skip/revalidate,
+  corrupted-file re-download, archive and patch-archive
+  verification, no partial publication, and temp-file cleanup. No
+  live CDN and no game process involved.
 - `tests/run_downloader_tests.sh`: optional Linux launcher that
   builds both suites and orchestrates the fixture server.
   Development convenience - not part of production operation.
@@ -185,6 +223,7 @@ and 7/7 integration).
   prepared build).
 - Root file size is not published in the build config; root is
   verified by BLTE frames only.
-- Patch archives and the file index are resolved but not yet
-  downloaded (data-plane availability pending); the archive policy
-  covers the primary data archives.
+- Loose metadata objects purged from a CDN (the normal state on
+  Firestorm) cannot be downloaded by any tool; extractors must
+  recover encoding/root from the archives themselves. The
+  downloader records every purge in the manifest.

@@ -131,7 +131,12 @@ namespace bfa_cdn_downloader
         {
             Md5NamedFile,   // MD5(content) must equal the file name
             BlteVerified,   // size (when known) + BLTE frame hashes
-            ArchiveData     // exact size + BLTE magic spot checks
+            ArchiveData,    // exact size + BLTE magic spot checks
+            StructuralIndex // any size accepted at transfer time;
+                            // the caller applies the authoritative
+                            // index structure check before keeping
+                            // the file (config-listed index sizes
+                            // are advisory on live CDNs)
         };
 
         struct DownloadAttempt
@@ -163,9 +168,11 @@ namespace bfa_cdn_downloader
             bool verbose,
             std::ostream& log,
             ManifestFileEntry& entryOut,
-            std::vector<DownloadAttempt>& attempts)
+            std::vector<DownloadAttempt>& attempts,
+            bool& allAttemptsNotFoundOut)
         {
             entryOut = ManifestFileEntry();
+            allAttemptsNotFoundOut = false;
             entryOut.logicalName = logicalName;
             entryOut.relativeOutputPath = relativePath;
             entryOut.expectedSize = expectedSize;
@@ -279,6 +286,27 @@ namespace bfa_cdn_downloader
                     continue;
                 }
 
+                // An NGDP object is never zero-length (a bare index
+                // footer is already 28 bytes), so an empty body is
+                // always a fake success even when no authoritative
+                // size is known.
+                if (sinkContext.written == 0)
+                {
+                    attempt.error =
+                        "empty body rejected (NGDP objects are "
+                        "never zero-length)";
+                    attempts.push_back(attempt);
+                    removeFileIfExists(tempPath, error);
+
+                    if (verbose)
+                    {
+                        log << "  attempt rejected: " << urls[i]
+                            << " (" << attempt.error << ")\n";
+                    }
+
+                    continue;
+                }
+
                 transferred = true;
                 usedUrl = urls[i];
                 entryOut.actualSize =
@@ -292,6 +320,7 @@ namespace bfa_cdn_downloader
                 entryOut.status = FileStatus::Failed;
 
                 std::string details;
+                bool allNotFound = true;
 
                 for (size_t i = 0; i < attempts.size(); ++i)
                 {
@@ -300,8 +329,15 @@ namespace bfa_cdn_downloader
 
                     details += attempts[i].url + ": " +
                         attempts[i].error;
+
+                    if (attempts[i].status != 404)
+                        allNotFound = false;
                 }
 
+                if (attempts.empty())
+                    allNotFound = false;
+
+                allAttemptsNotFoundOut = allNotFound;
                 entryOut.detail = details;
                 return false;
             }
@@ -547,6 +583,7 @@ namespace bfa_cdn_downloader
             json << "false";
 
         json << ",\n";
+        json << "  \"exit_code\": " << result.exitCode << ",\n";
         json << "  \"source_executable\": {\n";
         json << "    \"sha256\": \""
             << jsonEscape(result.exeSha256) << "\",\n";
@@ -619,6 +656,12 @@ namespace bfa_cdn_downloader
             << result.summary.archiveCountPlanned << ",\n";
         json << "    \"archives_completed\": "
             << result.summary.archiveCountCompleted << ",\n";
+        json << "    \"patch_archives_total\": "
+            << result.summary.patchArchiveCountTotal << ",\n";
+        json << "    \"patch_archives_planned\": "
+            << result.summary.patchArchiveCountPlanned << ",\n";
+        json << "    \"patch_archives_completed\": "
+            << result.summary.patchArchiveCountCompleted << ",\n";
         json << "    \"metadata_bytes_expected\": "
             << result.summary.metadataBytesExpected << ",\n";
         json << "    \"archive_index_bytes_expected\": "
@@ -652,6 +695,12 @@ namespace bfa_cdn_downloader
                 << "\",\n";
             json << "      \"status\": \""
                 << fileStatusName(file.status) << "\",\n";
+
+            if (file.purgedFromCdn)
+                json << "      \"purged_from_cdn\": true,\n";
+            else
+                json << "      \"purged_from_cdn\": false,\n";
+
             json << "      \"detail\": \""
                 << jsonEscape(file.detail) << "\"\n";
 
@@ -898,9 +947,12 @@ namespace bfa_cdn_downloader
             hostBases.push_back(base);
         }
 
-        // The discovery root also serves as a fallback host (used by
-        // CDN deployments that serve everything from one front end).
-        hostBases.push_back(result.endpoints.cdnRoot);
+        // The discovery root is deliberately NOT used as a fallback
+        // host: on the Firestorm deployment it is a PHP front end
+        // that answers every path with an empty HTTP 200, which
+        // poisons purge (404) classification. The TSV hosts are
+        // authoritative - the real client only ever uses those
+        // (confirmed by first-startup packet capture).
 
         log << "NGDP chain: RESOLVED\n";
         log << "  Region: " << result.versions.region << '\n';
@@ -935,6 +987,7 @@ namespace bfa_cdn_downloader
 
         ManifestFileEntry buildConfigEntry;
         std::vector<DownloadAttempt> buildAttempts;
+        bool buildConfigPurged = false;
         const std::string buildConfigRel =
             "cdn/config/" + hexPairPath(result.buildConfigHash);
         const std::string buildConfigPath = joinPath(
@@ -972,7 +1025,7 @@ namespace bfa_cdn_downloader
             ContentExpectation::Md5NamedFile,
             std::vector<uint64_t>(), httpOptions,
             options.verbose, log, buildConfigEntry,
-            buildAttempts))
+            buildAttempts, buildConfigPurged))
         {
             // Configuration files are part of chain resolution, not
             // asset downloads: they are fetched even in dry-run mode
@@ -1002,6 +1055,7 @@ namespace bfa_cdn_downloader
 
         ManifestFileEntry cdnConfigEntry;
         std::vector<DownloadAttempt> cdnAttempts;
+        bool cdnConfigPurged = false;
         const std::string cdnConfigRel =
             "cdn/config/" + hexPairPath(result.cdnConfigHash);
         const std::string cdnConfigPath = joinPath(
@@ -1039,7 +1093,8 @@ namespace bfa_cdn_downloader
             "cdn-config", result.cdnConfigHash, -1,
             ContentExpectation::Md5NamedFile,
             std::vector<uint64_t>(), httpOptions,
-            options.verbose, log, cdnConfigEntry, cdnAttempts))
+            options.verbose, log, cdnConfigEntry, cdnAttempts,
+            cdnConfigPurged))
         {
             std::vector<uint8_t> content;
 
@@ -1241,6 +1296,32 @@ namespace bfa_cdn_downloader
 
         result.summary.archiveCountPlanned = plannedArchives;
 
+        result.summary.patchArchiveCountTotal =
+            result.cdnConfig.patchArchives.size();
+
+        size_t plannedPatchArchives = 0;
+
+        if (options.patchArchivePolicy == ArchivePolicy::All)
+        {
+            plannedPatchArchives =
+                result.cdnConfig.patchArchives.size();
+        }
+
+        if (options.patchArchivePolicy == ArchivePolicy::Limited)
+        {
+            plannedPatchArchives = options.maxPatchArchives;
+
+            if (plannedPatchArchives >
+                result.cdnConfig.patchArchives.size())
+            {
+                plannedPatchArchives =
+                    result.cdnConfig.patchArchives.size();
+            }
+        }
+
+        result.summary.patchArchiveCountPlanned =
+            plannedPatchArchives;
+
         for (size_t i = 0; i < result.cdnConfig.archiveIndexSizes.size() &&
             i < plannedArchives; ++i)
         {
@@ -1251,6 +1332,18 @@ namespace bfa_cdn_downloader
         result.summary.archiveBytesEstimated =
             ArchiveSizeEstimate *
             static_cast<unsigned long long>(plannedArchives);
+
+        for (size_t i = 0;
+            i < result.cdnConfig.patchArchiveIndexSizes.size() &&
+            i < plannedPatchArchives; ++i)
+        {
+            result.summary.archiveIndexBytesExpected +=
+                result.cdnConfig.patchArchiveIndexSizes[i];
+        }
+
+        result.summary.archiveBytesEstimated +=
+            ArchiveSizeEstimate *
+            static_cast<unsigned long long>(plannedPatchArchives);
 
         // ---------------------------------------------------------
         // Step 5: report findings.
@@ -1278,6 +1371,8 @@ namespace bfa_cdn_downloader
             << result.summary.archiveIndexBytesExpected
             << "; archive bytes estimated "
             << result.summary.archiveBytesEstimated << '\n';
+        log << "Patch archives: " << plannedPatchArchives << " of "
+            << result.cdnConfig.patchArchives.size() << " planned\n";
         log << "Output directory: " << options.outputDirectory
             << '\n';
 
@@ -1367,6 +1462,7 @@ namespace bfa_cdn_downloader
             }
 
             std::vector<DownloadAttempt> attempts;
+            bool purged = false;
 
             const bool ok = downloadVerifiedFile(
                 urls, destination, relativePath,
@@ -1374,7 +1470,23 @@ namespace bfa_cdn_downloader
                 plan.expectedSize,
                 ContentExpectation::BlteVerified,
                 std::vector<uint64_t>(), httpOptions,
-                options.verbose, log, entry, attempts);
+                options.verbose, log, entry, attempts, purged);
+
+            if (!ok && purged)
+            {
+                // Loose metadata objects are commonly purged from
+                // private CDNs (the client itself does not need them:
+                // encoding/root live inside the archives). Record the
+                // purge prominently but do not fail the session.
+                entry.purgedFromCdn = true;
+                entry.detail =
+                    "HTTP 404 on every candidate host/path - object "
+                    "purged from this CDN";
+                result.warnings.push_back(
+                    plan.logicalName + " (" + plan.hash +
+                    ") is not available on the CDN (purged); it is "
+                    "recoverable from the archives when present");
+            }
 
             result.files.push_back(entry);
 
@@ -1389,20 +1501,186 @@ namespace bfa_cdn_downloader
         }
 
         // ---------------------------------------------------------
-        // Step 7: archive indices + archives (when requested).
+        // Step 7: loose file indices, archive indices and archives.
         // ---------------------------------------------------------
-        for (size_t i = 0; i < plannedArchives; ++i)
-        {
-            const std::string archiveHash =
-                result.cdnConfig.archives[i];
-            long long expectedIndexSize = -1;
 
-            if (i < result.cdnConfig.archiveIndexSizes.size())
+        // Loose-file indices (file-index / patch-file-index) list
+        // unarchived CDN objects. They follow the same index format
+        // and naming chain (MD5(footer) == file name).
+        {
+            std::vector<std::string> looseNames;
+            std::vector<std::string> looseHashes;
+            std::vector<long long> looseSizes;
+
+            if (!result.cdnConfig.fileIndex.empty())
             {
-                expectedIndexSize = static_cast<long long>(
-                    result.cdnConfig.archiveIndexSizes[i]);
+                looseNames.push_back("file-index");
+                looseHashes.push_back(result.cdnConfig.fileIndex);
+                looseSizes.push_back(static_cast<long long>(
+                    result.cdnConfig.fileIndexSize));
             }
 
+            if (!result.cdnConfig.patchFileIndex.empty())
+            {
+                looseNames.push_back("patch-file-index");
+                looseHashes.push_back(
+                    result.cdnConfig.patchFileIndex);
+                looseSizes.push_back(static_cast<long long>(
+                    result.cdnConfig.patchFileIndexSize));
+            }
+
+            for (size_t i = 0; i < looseHashes.size(); ++i)
+            {
+                const std::string looseHash = looseHashes[i];
+                const long long looseSize = looseSizes[i];
+                const std::string relativePath =
+                    "cdn/data/" + hexPairPath(looseHash);
+                const std::string destination = joinPath(
+                    options.outputDirectory, relativePath);
+
+                std::vector<std::string> urls;
+
+                for (size_t h = 0; h < hostBases.size(); ++h)
+                {
+                    urls.push_back(
+                        hostBases[h] + "/data/" +
+                        hexPairPath(looseHash));
+                }
+
+                for (size_t h = 0; h < hostBases.size(); ++h)
+                {
+                    urls.push_back(
+                        hostBases[h] + "/config/" +
+                        hexPairPath(looseHash));
+                }
+
+                ManifestFileEntry entry;
+                bool looseUsable = false;
+
+                // Config-listed loose index sizes are advisory; the
+                // structural chain is authoritative (same policy as
+                // archive indices).
+                if (pathExists(destination))
+                {
+                    std::vector<uint8_t> content;
+
+                    if (readFileWhole(destination, content, error))
+                    {
+                        ArchiveIndexInfo info;
+                        std::string indexError;
+
+                        if (parseAndVerifyArchiveIndex(
+                                content, looseHash, info,
+                                indexError))
+                        {
+                            entry.actualSize =
+                                static_cast<long long>(
+                                    content.size());
+                            entry.verification =
+                                VerificationLevel::IndexStructure;
+                            entry.expectedChecksum = looseHash;
+                            entry.actualChecksum = looseHash;
+                            entry.status =
+                                FileStatus::SkippedExisting;
+                            looseUsable = true;
+                        }
+                    }
+                }
+
+                if (!looseUsable)
+                {
+                    std::vector<DownloadAttempt> attempts;
+                    std::vector<uint64_t> noFragments;
+                    bool purged = false;
+
+                    const bool ok = downloadVerifiedFile(
+                        urls, destination, relativePath,
+                        looseNames[i], std::string(), -1,
+                        ContentExpectation::StructuralIndex,
+                        noFragments, httpOptions, options.verbose,
+                        log, entry, attempts, purged);
+
+                    if (ok)
+                    {
+                        std::vector<uint8_t> content;
+
+                        if (readFileWhole(
+                                destination, content, error))
+                        {
+                            ArchiveIndexInfo info;
+                            std::string indexError;
+
+                            if (parseAndVerifyArchiveIndex(
+                                    content, looseHash, info,
+                                    indexError))
+                            {
+                                entry.verification =
+                                    VerificationLevel::
+                                        IndexStructure;
+                                entry.expectedChecksum = looseHash;
+                                entry.actualChecksum = looseHash;
+
+                                if (looseSize >= 0 &&
+                                    static_cast<long long>(
+                                        content.size()) != looseSize)
+                                {
+                                    result.warnings.push_back(
+                                        looseNames[i] +
+                                        ": served size differs "
+                                        "from the config-listed "
+                                        "size (advisory); "
+                                        "structural verification "
+                                        "is authoritative and "
+                                        "passed");
+                                }
+                            }
+                            else
+                            {
+                                entry.status = FileStatus::Failed;
+                                entry.detail = indexError;
+                                removeFileIfExists(
+                                    destination, error);
+                            }
+                        }
+                    }
+                    else if (purged)
+                    {
+                        entry.purgedFromCdn = true;
+                        entry.detail =
+                            "HTTP 404 on every candidate host/path "
+                            "- object purged from this CDN";
+                        result.warnings.push_back(
+                            looseNames[i] +
+                            " is not available on the CDN "
+                            "(purged)");
+                    }
+                }
+
+                entry.logicalName = looseNames[i];
+
+                if (entry.relativeOutputPath.empty())
+                    entry.relativeOutputPath = relativePath;
+
+                if (entry.cdnUrl.empty() && !urls.empty())
+                    entry.cdnUrl = urls[0];
+
+                if (entry.expectedSize < 0)
+                    entry.expectedSize = looseSize;
+
+                result.files.push_back(entry);
+            }
+        }
+
+        // Archive processing, shared between data and patch
+        // archives.
+        size_t purgedHardFailures = 0;
+
+        auto processArchive =
+            [&](const std::string& archiveHash,
+                long long expectedIndexSize,
+                const std::string& logicalPrefix,
+                size_t& completedCounter)
+        {
             const std::string indexRelative =
                 "cdn/data/" + hexPairPath(archiveHash) + ".index";
             const std::string indexPath = joinPath(
@@ -1421,13 +1699,17 @@ namespace bfa_cdn_downloader
             std::vector<DownloadAttempt> indexAttempts;
             std::vector<uint8_t> indexBytes;
             bool indexUsable = false;
+            bool indexPurged = false;
 
-            // Existing index: verify size, then the authoritative
+            // Existing index: the authoritative check is the
             // structural chain (footer checksum + naming + per-block
             // MD5s). Index names are MD5(footer), NOT MD5(content).
-            if (pathExists(indexPath) &&
-                (expectedIndexSize < 0 ||
-                 fileSize(indexPath) == expectedIndexSize))
+            // The config-listed index size is advisory only: live
+            // CDNs serve index revisions whose byte size differs
+            // from archives-index-size (observed on Firestorm:
+            // config says 135988, served and client-fetched file is
+            // 131868 and structurally valid).
+            if (pathExists(indexPath))
             {
                 std::vector<uint8_t> content;
 
@@ -1440,7 +1722,7 @@ namespace bfa_cdn_downloader
                             content, archiveHash, info, indexError))
                     {
                         indexEntry.logicalName =
-                            "archive-index-" + archiveHash;
+                            logicalPrefix + "-index-" + archiveHash;
                         indexEntry.relativeOutputPath = indexRelative;
                         indexEntry.cdnUrl = indexUrls[0];
                         indexEntry.expectedSize = expectedIndexSize;
@@ -1471,15 +1753,17 @@ namespace bfa_cdn_downloader
 
                 const bool ok = downloadVerifiedFile(
                     indexUrls, indexPath, indexRelative,
-                    "archive-index-" + archiveHash,
-                    std::string(), expectedIndexSize,
-                    ContentExpectation::BlteVerified,
+                    logicalPrefix + "-index-" + archiveHash,
+                    std::string(), -1,
+                    ContentExpectation::StructuralIndex,
                     noFragments, httpOptions, options.verbose,
-                    log, indexEntry, indexAttempts);
+                    log, indexEntry, indexAttempts, indexPurged);
 
-                // Indexes are not BLTE; BlteVerified degrades to the
-                // size check. Apply the authoritative structural
-                // verification on top.
+                // Indexes are not BLTE and the config-listed size is
+                // advisory: StructuralIndex accepts any non-empty
+                // transfer, then the authoritative structural
+                // verification below decides whether the file is
+                // kept.
                 if (ok)
                 {
                     std::vector<uint8_t> content;
@@ -1498,8 +1782,26 @@ namespace bfa_cdn_downloader
                             indexEntry.expectedChecksum =
                                 archiveHash;
                             indexEntry.actualChecksum = archiveHash;
+
+                            if (expectedIndexSize >= 0 &&
+                                static_cast<long long>(
+                                    content.size()) !=
+                                expectedIndexSize)
+                            {
+                                result.warnings.push_back(
+                                    logicalPrefix + "-index-" +
+                                    archiveHash +
+                                    ": served size differs from "
+                                    "the config-listed index size "
+                                    "(advisory); structural "
+                                    "verification is authoritative "
+                                    "and passed");
+                            }
+
                             indexBytes.swap(content);
                             indexUsable = true;
+                            indexEntry.expectedSize =
+                                expectedIndexSize;
                         }
                         else
                         {
@@ -1513,15 +1815,26 @@ namespace bfa_cdn_downloader
                 }
             }
 
+            if (!indexUsable && indexPurged)
+            {
+                indexEntry.purgedFromCdn = true;
+                indexEntry.detail =
+                    "HTTP 404 on every candidate host/path - object "
+                    "purged from this CDN";
+
+                if (!options.allowMissing)
+                    ++purgedHardFailures;
+            }
+
             result.files.push_back(indexEntry);
 
             if (!indexUsable)
             {
                 result.warnings.push_back(
-                    "archive " + archiveHash +
+                    logicalPrefix + " " + archiveHash +
                     ": index unavailable or invalid; archive data "
                     "not downloaded");
-                continue;
+                return;
             }
 
             // Parse the index to obtain the exact archive size and
@@ -1533,9 +1846,9 @@ namespace bfa_cdn_downloader
                     indexBytes, archiveHash, info, indexError))
             {
                 result.warnings.push_back(
-                    "archive " + archiveHash +
+                    logicalPrefix + " " + archiveHash +
                     ": index re-parse failed: " + indexError);
-                continue;
+                return;
             }
 
             const long long expectedArchiveSize =
@@ -1563,8 +1876,6 @@ namespace bfa_cdn_downloader
                     info.entries[e].archiveOffset);
 
             ManifestFileEntry archiveEntry;
-            existingEntry = ManifestFileEntry();
-            existingDetail.clear();
 
             const long long existingArchiveSize =
                 fileSize(archivePath);
@@ -1572,7 +1883,7 @@ namespace bfa_cdn_downloader
             if (existingArchiveSize == expectedArchiveSize)
             {
                 archiveEntry.logicalName =
-                    "archive-" + archiveHash;
+                    logicalPrefix + "-" + archiveHash;
                 archiveEntry.relativeOutputPath = archiveRelative;
                 archiveEntry.cdnUrl = archiveUrls[0];
                 archiveEntry.expectedSize = expectedArchiveSize;
@@ -1584,24 +1895,74 @@ namespace bfa_cdn_downloader
                     "existing file size matches the index-derived "
                     "archive size; fragment magics not re-checked";
                 result.files.push_back(archiveEntry);
-                result.summary.archiveCountCompleted += 1;
-                continue;
+                completedCounter += 1;
+                return;
             }
 
             std::vector<DownloadAttempt> archiveAttempts;
+            bool archivePurged = false;
 
             const bool archiveOk = downloadVerifiedFile(
                 archiveUrls, archivePath, archiveRelative,
-                "archive-" + archiveHash, std::string(),
+                logicalPrefix + "-" + archiveHash, std::string(),
                 expectedArchiveSize,
                 ContentExpectation::ArchiveData,
                 fragmentOffsets, httpOptions, options.verbose,
-                log, archiveEntry, archiveAttempts);
+                log, archiveEntry, archiveAttempts, archivePurged);
+
+            if (!archiveOk && archivePurged)
+            {
+                archiveEntry.purgedFromCdn = true;
+                archiveEntry.detail =
+                    "HTTP 404 on every candidate host/path - object "
+                    "purged from this CDN";
+
+                if (!options.allowMissing)
+                    ++purgedHardFailures;
+
+                result.warnings.push_back(
+                    logicalPrefix + " " + archiveHash +
+                    " is not available on the CDN (purged)");
+            }
 
             result.files.push_back(archiveEntry);
 
             if (archiveOk)
-                result.summary.archiveCountCompleted += 1;
+                completedCounter += 1;
+        };
+
+        for (size_t i = 0; i < plannedArchives; ++i)
+        {
+            long long expectedIndexSize = -1;
+
+            if (i < result.cdnConfig.archiveIndexSizes.size())
+            {
+                expectedIndexSize = static_cast<long long>(
+                    result.cdnConfig.archiveIndexSizes[i]);
+            }
+
+            processArchive(
+                result.cdnConfig.archives[i],
+                expectedIndexSize,
+                "archive",
+                result.summary.archiveCountCompleted);
+        }
+
+        for (size_t i = 0; i < plannedPatchArchives; ++i)
+        {
+            long long expectedIndexSize = -1;
+
+            if (i < result.cdnConfig.patchArchiveIndexSizes.size())
+            {
+                expectedIndexSize = static_cast<long long>(
+                    result.cdnConfig.patchArchiveIndexSizes[i]);
+            }
+
+            processArchive(
+                result.cdnConfig.patchArchives[i],
+                expectedIndexSize,
+                "patch-archive",
+                result.summary.patchArchiveCountCompleted);
         }
 
         // ---------------------------------------------------------
@@ -1611,12 +1972,19 @@ namespace bfa_cdn_downloader
 
         for (size_t i = 0; i < result.files.size(); ++i)
         {
-            if (result.files[i].status == FileStatus::Failed)
+            // Objects purged from the CDN are recorded and warned
+            // about; requested archives/indices that were purged
+            // only fail the session without --allow-missing.
+            if (result.files[i].status == FileStatus::Failed &&
+                !result.files[i].purgedFromCdn)
             {
                 result.exitCode = 1;
                 break;
             }
         }
+
+        if (purgedHardFailures > 0)
+            result.exitCode = 1;
 
         if (result.buildConfig.valid == false && !options.dryRun)
             result.exitCode = 1;
