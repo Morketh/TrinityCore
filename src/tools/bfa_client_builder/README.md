@@ -2,18 +2,98 @@
 
 Evidence-driven, transactional patcher for the prepared BFA 8.3.7
 build 35662 client executable. C++11, OpenSSL libcrypto.
+Runs on Linux and Windows from one shared implementation with
+platform-specific filesystem backends.
+
+## Architecture
+
+    Shared C++ core (platform-independent)
+      PE parsing, identity + SHA-256 validation, evidence gate,
+      patch catalog, target/overlap validation, staged application,
+      output digest, on-disk verification, JSON manifest
+                    |
+      platform/filesystem.hpp  (one interface)
+        |                          |
+    filesystem_posix.cpp    filesystem_windows.cpp
+    (mkstemp + write +      (GetTempFileNameW + WriteFile +
+     fsync + link(),         FlushFileBuffers + MoveFileExW
+     EEXIST = no-replace)    without REPLACE_EXISTING)
+
+Atomic no-replace guarantees:
+
+- POSIX: `link(temp, dest)` fails with `EEXIST` — a single atomic
+  VFS operation; an existing destination is never replaced.
+- Windows: `MoveFileExW(temp, dest, MOVEFILE_WRITE_THROUGH)` with no
+  `MOVEFILE_REPLACE_EXISTING` flag. This maps to
+  `NtSetInformationFile(FileRenameInformation)` with
+  `ReplaceIfExists = FALSE`: the existence check and rename happen as
+  one atomic kernel/NTFS operation, so there is no check-then-rename
+  race. `MOVEFILE_COPY_ALLOWED` is deliberately not used (a
+  cross-volume copy would be non-atomic; same-directory temp files
+  make publication same-volume). `ERROR_ALREADY_EXISTS` /
+  `ERROR_FILE_EXISTS` map to `DestinationExists`.
+
+The Windows backend uses only the native Win32 API — no WSL, Cygwin,
+MSYS, or POSIX emulation. POSIX permission bits are applied on Linux
+and ignored on Windows (destination inherits the directory ACL);
+permissions are excluded from cross-platform determinism comparisons.
 
 ## Usage
 
     bfa_client_patcher <input-BFA-8.3.7-build-35662.exe> <output.exe>
 
-Build both CLIs reproducibly:
+### Linux
 
-    ./build_builder.sh [output-dir]     # defaults to ./out
+Requirements: g++ (C++11), OpenSSL libcrypto development headers,
+bash, python3 (test scripts only).
 
-Run every test suite:
+    ./build_builder.sh [output-dir]        # defaults to ./out
+    ./tests/run_all_tests.sh               # 9 suites
 
-    ./tests/run_all_tests.sh
+### Windows (native)
+
+Requirements: MSVC 2015+ or mingw-w64 g++ (C++11), OpenSSL
+(static libcrypto recommended), CMake >= 3.10. No WSL/Cygwin/MSYS.
+
+    cmake -S . -B build -DBFA_BUILD_TESTS=ON -DOPENSSL_ROOT_DIR=<openssl-prefix>
+    cmake --build build --config Release
+    ctest --test-dir build -C Release --output-on-failure   # 7 suites
+
+### Windows (cross-compiled from Linux, tested under wine)
+
+Requirements: mingw-w64 g++, wine, a mingw OpenSSL prefix (e.g.
+extracted from the msys2 `mingw-w64-x86_64-openssl` package into
+`~/.local/opt/mingw-openssl`).
+
+    ./build_windows.sh          # cmake + mingw toolchain -> build-windows/
+    ./run_windows_tests.sh      # ctest with wine as the emulator
+
+### Proton/Wine client runtime check
+
+The Windows client runtime is validated with Proton on the Linux
+host (no Windows VM). Isolated prefix and invocation:
+
+    export STEAM_COMPAT_DATA_PATH=$HOME/.bfa-proton-test
+    export STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/.steam/debian-installation
+    # console tools (output visible via Proton's own wine binary):
+    WINEPREFIX=$HOME/.bfa-proton-test/pfx \
+      "$HOME/.steam/debian-installation/steamapps/common/Proton - Experimental/files/bin/wine" \
+      <tool>.exe
+    # game client (GUI): run from the client directory:
+    cd <client-dir> && WINEPREFIX=$HOME/.bfa-proton-test/pfx \
+      "$HOME/.steam/debian-installation/steamapps/common/Proton - Experimental/files/bin/wine" \
+      ./bfa35662-Wow-patched.exe
+
+Observed: the patched client initializes (vkd3d D3D12->Vulkan,
+sound SI3/SE3, M2 models, hotfix system), writes
+`HKCU\Software\Blizzard Entertainment\World of Warcraft\Client`
+hardware info into the isolated prefix, and shuts down cleanly.
+The P006 `Launch Options` registry path is only exercised when the
+client is started through the Battle.net launcher flow, so a direct
+exe launch leaves that key untouched — launcher-mediated registry
+behavior remains to be instrumented. No account authentication was
+attempted, and the portal hostname still points at Blizzard
+(P001/P003 disabled), so no private-server login flow was tested.
 
 ## Input requirements
 

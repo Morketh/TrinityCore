@@ -1,14 +1,23 @@
 #pragma once
 
-#include <cerrno>
-#include <cstddef>
+#include "platform/filesystem.hpp"
+
 #include <cstdint>
-#include <fcntl.h>
-#include <limits>
 #include <string>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <vector>
+
+// Portable atomic-output facade.
+//
+// The public interface is unchanged for callers (pipeline, CLIs, tests);
+// the platform-dependent work lives in the platform backend selected at
+// compile time (platform/filesystem_posix.cpp or
+// platform/filesystem_windows.cpp).
+//
+// Mapping policy: platform::FilesystemError::DestinationExists is
+// reported to facade callers as AtomicOutputError::PublishFailed with
+// the raw OS error preserved in `systemError` (EEXIST on POSIX,
+// ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS on Windows). Backend-level
+// tests that need the distinction call the platform interface directly.
 
 namespace bfa_client_builder
 {
@@ -49,124 +58,58 @@ namespace bfa_client_builder
         return "Unknown atomic output error";
     }
 
+    inline AtomicOutputError mapAtomicOutputError(
+        platform::FilesystemError error)
+    {
+        switch (error)
+        {
+            case platform::FilesystemError::None:
+                return AtomicOutputError::None;
+            case platform::FilesystemError::EmptyPath:
+                return AtomicOutputError::EmptyPath;
+            case platform::FilesystemError::TemporaryFileCreationFailed:
+                return AtomicOutputError::TemporaryFileCreationFailed;
+            case platform::FilesystemError::PermissionChangeFailed:
+                return AtomicOutputError::PermissionChangeFailed;
+            case platform::FilesystemError::WriteFailed:
+                return AtomicOutputError::WriteFailed;
+            case platform::FilesystemError::SyncFailed:
+                return AtomicOutputError::SyncFailed;
+            case platform::FilesystemError::CloseFailed:
+                return AtomicOutputError::CloseFailed;
+            case platform::FilesystemError::PublishFailed:
+                return AtomicOutputError::PublishFailed;
+            case platform::FilesystemError::DestinationExists:
+                return AtomicOutputError::PublishFailed;
+        }
+
+        return AtomicOutputError::PublishFailed;
+    }
+
+    // `outputMode` carries POSIX permission bits (for example 0644).
+    // POSIX backends apply them; the Windows backend ignores them.
     inline bool writeFileAtomicallyNoReplace(
         const std::string& outputPath,
         const std::vector<uint8_t>& data,
-        mode_t outputMode,
+        uint32_t outputMode,
         AtomicOutputError& error,
         int& systemError)
     {
-        error = AtomicOutputError::None;
-        systemError = 0;
+        platform::FilesystemError backendError =
+            platform::FilesystemError::None;
 
-        if (outputPath.empty())
-        {
-            error = AtomicOutputError::EmptyPath;
-            return false;
-        }
+        const bool published = platform::writeFileAtomicallyNoReplace(
+            outputPath,
+            data,
+            outputMode,
+            backendError,
+            systemError);
 
-        std::string temporaryPath = outputPath + ".tmp.XXXXXX";
-        std::vector<char> temporaryName(
-            temporaryPath.begin(), temporaryPath.end());
-        temporaryName.push_back('\0');
+        error = mapAtomicOutputError(backendError);
 
-        const int descriptor = mkstemp(temporaryName.data());
+        if (!published && backendError == platform::FilesystemError::None)
+            error = AtomicOutputError::PublishFailed;
 
-        if (descriptor < 0)
-        {
-            error = AtomicOutputError::TemporaryFileCreationFailed;
-            systemError = errno;
-            return false;
-        }
-
-        temporaryPath.assign(temporaryName.data());
-
-        bool descriptorOpen = true;
-        bool success = false;
-
-        if (fchmod(descriptor, outputMode) != 0)
-        {
-            error = AtomicOutputError::PermissionChangeFailed;
-            systemError = errno;
-        }
-        else
-        {
-            size_t written = 0;
-
-            while (written < data.size())
-            {
-                size_t remaining = data.size() - written;
-                const size_t maximumWrite =
-                    static_cast<size_t>(
-                        (std::numeric_limits<ssize_t>::max)());
-
-                if (remaining > maximumWrite)
-                    remaining = maximumWrite;
-
-                const ssize_t result = write(
-                    descriptor,
-                    data.data() + written,
-                    remaining);
-
-                if (result < 0)
-                {
-                    if (errno == EINTR)
-                        continue;
-
-                    error = AtomicOutputError::WriteFailed;
-                    systemError = errno;
-                    break;
-                }
-
-                if (result == 0)
-                {
-                    error = AtomicOutputError::WriteFailed;
-                    systemError = EIO;
-                    break;
-                }
-
-                written += static_cast<size_t>(result);
-            }
-
-            if (error == AtomicOutputError::None)
-            {
-                if (fsync(descriptor) != 0)
-                {
-                    error = AtomicOutputError::SyncFailed;
-                    systemError = errno;
-                }
-            }
-        }
-
-        if (close(descriptor) != 0)
-        {
-            if (error == AtomicOutputError::None)
-            {
-                error = AtomicOutputError::CloseFailed;
-                systemError = errno;
-            }
-        }
-
-        descriptorOpen = false;
-
-        if (error == AtomicOutputError::None)
-        {
-            if (link(temporaryPath.c_str(), outputPath.c_str()) != 0)
-            {
-                error = AtomicOutputError::PublishFailed;
-                systemError = errno;
-            }
-            else
-            {
-                success = true;
-            }
-        }
-
-        if (descriptorOpen)
-            close(descriptor);
-
-        unlink(temporaryPath.c_str());
-
-        return success;
+        return published;
     }
 }

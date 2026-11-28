@@ -1,4 +1,5 @@
 #include "../atomic_output.hpp"
+#include "platform_test_utils.hpp"
 
 #include <cerrno>
 #include <cstdio>
@@ -6,9 +7,11 @@
 #include <fstream>
 #include <iostream>
 #include <string>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -16,16 +19,7 @@ namespace
         const std::string& path,
         std::vector<uint8_t>& data)
     {
-        std::ifstream input(path.c_str(), std::ios::binary);
-
-        if (!input)
-            return false;
-
-        data.assign(
-            std::istreambuf_iterator<char>(input),
-            std::istreambuf_iterator<char>());
-
-        return input.good() || input.eof();
+        return bfa_client_builder::tests::readFileBytes(path, data);
     }
 
     bool testWritesCompleteFile(const std::string& directory)
@@ -49,12 +43,13 @@ namespace
         if (actual != expected)
             return false;
 
-        struct stat status;
-
-        if (stat(path.c_str(), &status) != 0)
-            return false;
-
-        return (status.st_mode & 0777) == 0644;
+#ifdef _WIN32
+        // Windows files inherit the directory ACL; POSIX permission
+        // bits are not part of cross-platform determinism.
+        return true;
+#else
+        return bfa_client_builder::tests::fileModeBits(path) == 0644;
+#endif
     }
 
     bool testEmptyFile(const std::string& directory)
@@ -69,12 +64,7 @@ namespace
                 path, empty, 0600, error, systemError))
             return false;
 
-        struct stat status;
-
-        if (stat(path.c_str(), &status) != 0)
-            return false;
-
-        return status.st_size == 0;
+        return bfa_client_builder::tests::fileSizeBytes(path) == 0;
     }
 
     bool testExistingDestinationIsPreserved(
@@ -84,19 +74,8 @@ namespace
         const std::vector<uint8_t> original = {0x11, 0x22, 0x33};
         const std::vector<uint8_t> replacement = {0xAA, 0xBB, 0xCC};
 
-        {
-            std::ofstream output(path.c_str(), std::ios::binary);
-
-            if (!output)
-                return false;
-
-            output.write(
-                reinterpret_cast<const char*>(original.data()),
-                static_cast<std::streamsize>(original.size()));
-
-            if (!output)
-                return false;
-        }
+        if (!bfa_client_builder::tests::writeFileBytes(path, original))
+            return false;
 
         bfa_client_builder::AtomicOutputError error;
         int systemError = 0;
@@ -111,8 +90,14 @@ namespace
         if (error != bfa_client_builder::AtomicOutputError::PublishFailed)
             return false;
 
+#ifdef _WIN32
+        if (systemError != ERROR_ALREADY_EXISTS &&
+            systemError != ERROR_FILE_EXISTS)
+            return false;
+#else
         if (systemError != EEXIST)
             return false;
+#endif
 
         std::vector<uint8_t> actual;
 
@@ -143,7 +128,7 @@ namespace
                          TemporaryFileCreationFailed)
             return false;
 
-        return access(path.c_str(), F_OK) != 0;
+        return !bfa_client_builder::tests::pathExists(path);
     }
 
     bool runTest(
@@ -153,26 +138,28 @@ namespace
     {
         const bool passed = test(directory);
 
-        std::cout << (passed ? "[PASS] " : "[FAIL] ")
-                  << name << '\n';
+        if (passed)
+            std::cout << "[PASS] ";
+        else
+            std::cout << "[FAIL] ";
 
+        std::cout << name << '\n';
         return passed;
     }
 }
 
 int main()
 {
-    char directoryTemplate[] = "/tmp/bfa-atomic-output.XXXXXX";
-    char* directory = mkdtemp(directoryTemplate);
+    const std::string testDirectory =
+        bfa_client_builder::tests::makeTempDirectory(
+            "bfa-atomic-output");
 
-    if (directory == nullptr)
+    if (testDirectory.empty())
     {
-        std::cerr << "Could not create test directory: "
-                  << errno << '\n';
+        std::cerr << "Could not create test directory\n";
         return 1;
     }
 
-    const std::string testDirectory(directory);
     int passed = 0;
     int failed = 0;
 
@@ -196,12 +183,13 @@ int main()
             ++failed;
     }
 
-    const std::string cleanupCommand =
-        "rm -rf '" + testDirectory + "'";
-    std::system(cleanupCommand.c_str());
+    bfa_client_builder::tests::removeDirectoryRecursive(testDirectory);
 
     std::cout << "\nPassed: " << passed
               << "\nFailed: " << failed << '\n';
 
-    return failed == 0 ? 0 : 1;
+    if (failed != 0)
+        return 1;
+
+    return 0;
 }

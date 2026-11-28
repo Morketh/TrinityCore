@@ -1,5 +1,6 @@
 #include "../patch_pipeline.hpp"
 #include "pe_fixture.hpp"
+#include "platform_test_utils.hpp"
 
 #include <cerrno>
 #include <cstdio>
@@ -7,9 +8,11 @@
 #include <iostream>
 #include <iterator>
 #include <string>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -64,49 +67,34 @@ namespace
 
         bool createDirectory()
         {
-            char directoryTemplate[] =
-                "/tmp/bfa-patch-pipeline.XXXXXX";
+            directory = bfa_client_builder::tests::makeTempDirectory(
+                "bfa-patch-pipeline");
 
-            char* result = mkdtemp(directoryTemplate);
-
-            if (result == nullptr)
+            if (directory.empty())
                 return false;
 
-            directory.assign(result);
             outputPath = directory + "/patched.exe";
             return true;
         }
 
         void cleanup()
         {
-            if (!outputPath.empty())
-                unlink(outputPath.c_str());
-
             if (!directory.empty())
-                rmdir(directory.c_str());
+                bfa_client_builder::tests::removeDirectoryRecursive(
+                    directory);
         }
     };
 
     bool fileExists(const std::string& path)
     {
-        struct stat status;
-        return stat(path.c_str(), &status) == 0;
+        return bfa_client_builder::tests::pathExists(path);
     }
 
     bool readFile(
         const std::string& path,
         std::vector<uint8_t>& data)
     {
-        std::ifstream input(path.c_str(), std::ios::binary);
-
-        if (!input)
-            return false;
-
-        data.assign(
-            std::istreambuf_iterator<char>(input),
-            std::istreambuf_iterator<char>());
-
-        return input.good() || input.eof();
+        return bfa_client_builder::tests::readFileBytes(path, data);
     }
 
     bool testSuccessfulPipeline()
@@ -294,7 +282,12 @@ namespace
                 bfa_client_builder::PatchPipelineError::OutputWriteFailed &&
             outputError ==
                 bfa_client_builder::AtomicOutputError::PublishFailed &&
+#ifdef _WIN32
+            (systemError == ERROR_ALREADY_EXISTS ||
+             systemError == ERROR_FILE_EXISTS) &&
+#else
             systemError == EEXIST &&
+#endif
             workingData == originalData &&
             readable &&
             actual == existing;

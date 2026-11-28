@@ -66,7 +66,7 @@ namespace bfa_client_builder
         const std::vector<PatchOperation>& operations,
         const std::vector<PatchEvidence>& evidence,
         const std::string& outputPath,
-        mode_t outputMode,
+        uint32_t outputMode,
         PatchPipelineReport& report,
         PatchPipelineError& pipelineError,
         size_t& failedOperationIndex,

@@ -9,9 +9,11 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 SUITES=(
     run_pe_image_tests.sh
     run_atomic_output_tests.sh
+    run_filesystem_backend_tests.sh
     run_patch_evidence_tests.sh
     run_patch_catalog_tests.sh
     run_patch_pipeline_tests.sh
+    run_determinism_tests.sh
     run_inspector_tests.sh
     run_patcher_tests.sh
 )

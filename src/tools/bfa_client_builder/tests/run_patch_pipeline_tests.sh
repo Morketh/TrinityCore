@@ -26,6 +26,7 @@ echo "========== PATCH PIPELINE TEST BUILD =========="
     -Wpedantic \
     -Werror \
     src/tools/bfa_client_builder/pe_image.cpp \
+    src/tools/bfa_client_builder/platform/filesystem_posix.cpp \
     src/tools/bfa_client_builder/tests/pe_fixture.cpp \
     src/tools/bfa_client_builder/tests/patch_pipeline_tests.cpp \
     -lcrypto \

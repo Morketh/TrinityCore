@@ -25,6 +25,7 @@ echo "========== ATOMIC OUTPUT TEST BUILD =========="
     -Wextra \
     -Wpedantic \
     -Werror \
+    src/tools/bfa_client_builder/platform/filesystem_posix.cpp \
     src/tools/bfa_client_builder/tests/atomic_output_tests.cpp \
     -o "$BUILD_DIR/atomic_output_tests"
 

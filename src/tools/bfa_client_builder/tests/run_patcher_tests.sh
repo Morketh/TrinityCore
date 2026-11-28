@@ -40,6 +40,7 @@ if ! g++ \
     -std=c++11 \
     -Wall -Wextra -Wpedantic -Werror \
     "$SOURCE_DIR/pe_image.cpp" \
+    "$SOURCE_DIR/platform/filesystem_posix.cpp" \
     "$SOURCE_DIR/patch_main.cpp" \
     -lcrypto \
     -o "$PATCHER"

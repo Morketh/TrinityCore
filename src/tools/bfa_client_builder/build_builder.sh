@@ -21,6 +21,7 @@ CXXFLAGS=(-std=c++11 -O2 -Wall -Wextra -Wpedantic -Werror)
 echo "========== BUILD bfa_client_patcher =========="
 "$CXX" "${CXXFLAGS[@]}" \
     src/tools/bfa_client_builder/pe_image.cpp \
+    src/tools/bfa_client_builder/platform/filesystem_posix.cpp \
     src/tools/bfa_client_builder/patch_main.cpp \
     -lcrypto \
     -o "$OUT_DIR/bfa_client_patcher"

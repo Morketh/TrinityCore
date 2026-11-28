@@ -1,0 +1,5 @@
+# Build artifacts (never commit)
+out/
+build/
+build-*/
+*.exe
