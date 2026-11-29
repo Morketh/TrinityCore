@@ -80,6 +80,8 @@ namespace bfa_cdn_downloader
         std::string rootSize;
         std::string encoding;
         std::string encodingSize;
+        std::vector<std::string> encodingKeys;
+        std::vector<uint64_t> encodingKeySizes;
         std::vector<std::string> install;
         std::vector<std::string> installSizes;
         std::vector<std::string> download;
@@ -135,32 +137,66 @@ namespace bfa_cdn_downloader
         DryRun,
         Downloaded,
         SkippedExisting,
+        Partial,
         Failed
     };
 
     const char* fileStatusName(FileStatus status);
 
+    struct ManifestAttempt
+    {
+        std::string url;
+        std::string error;
+        std::string contentRange;
+        long status;
+        unsigned long long bytesReceived;
+        std::string verification;
+        unsigned long long bytesRequested;
+        std::string fragmentKey;
+        unsigned long long archiveOffset;
+        unsigned long long fragmentSize;
+        std::string sourceIndex;
+
+        ManifestAttempt()
+            : status(0),
+              bytesReceived(0),
+              bytesRequested(0),
+              archiveOffset(0),
+              fragmentSize(0)
+        {
+        }
+    };
+
     // One entry of the download manifest.
     struct ManifestFileEntry
     {
         std::string logicalName;
+        std::string ckey;
+        std::string ekey;
         std::string cdnUrl;
         std::string relativeOutputPath;
         long long expectedSize;
         long long actualSize;
+        long long expectedEncodedSize;
+        long long expectedDecodedSize;
         std::string expectedChecksum;
         std::string actualChecksum;
         VerificationLevel verification;
         FileStatus status;
         bool purgedFromCdn;
+        bool required;
+        std::vector<ManifestAttempt> attempts;
         std::string detail;
 
         ManifestFileEntry()
             : expectedSize(-1),
               actualSize(-1),
+              expectedEncodedSize(-1),
+              expectedDecodedSize(-1),
               verification(VerificationLevel::None),
               status(FileStatus::DryRun),
-              purgedFromCdn(false)
+              purgedFromCdn(false),
+              required(true)
         {
         }
     };

@@ -397,6 +397,16 @@ namespace bfa_cdn_downloader
         infoOut.rootSize = config.first("root-size");
         infoOut.encoding = config.first("encoding");
         infoOut.encodingSize = config.first("encoding-size");
+        infoOut.encodingKeys = config.all("encoding");
+        infoOut.encodingKeySizes.clear();
+
+        if (!parseSizeList(
+                config, "encoding-size", infoOut.encodingKeySizes))
+        {
+            errorOut = "malformed encoding-size list";
+            return false;
+        }
+
         infoOut.install = config.all("install");
         infoOut.installSizes = config.all("install-size");
         infoOut.download = config.all("download");

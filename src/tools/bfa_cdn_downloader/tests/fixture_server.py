@@ -97,7 +97,7 @@ def make_archive_index(entries, offset_bytes=4):
     footer_body += struct.pack("<I", len(entries))
     footer_hash = hashlib.md5(bytes(footer_body) + b"\x00" * 8).digest()[:8]
 
-    toc_hash = hashlib.md5(b"fixture-toc").digest()[:8]
+    toc_hash = hashlib.md5(bytes(toc) + bytes(block_hashes)).digest()[:8]
     footer = toc_hash + footer_body + footer_hash
     data = bytes(blocks) + bytes(toc) + bytes(footer)
     return data
@@ -133,19 +133,24 @@ def generate_tree(fixdir: str, port: int):
     frag1 = make_blte(b"fragment-one-" + b"A" * 51)
     frag2 = make_blte(b"fragment-two-" + b"B" * 37)
     archive = frag1 + frag2
-    key1 = bytes(range(16))
-    key2 = bytes(range(16, 32))
+    key1 = hashlib.md5(frag1).digest()
+    key2 = hashlib.md5(frag2).digest()
     index_data = make_archive_index([
         (key1, len(frag1), 0),
         (key2, len(frag2), len(frag1)),
     ])
     archive_name = md5hex(index_data[-0x1C:])
 
-    # Healthy patch archive: one BLTE fragment.
+    # Healthy patch archive: two BLTE fragments.
     pfrag = make_blte(b"patch-fragment-" + b"P" * 33)
-    patch_archive = pfrag
-    pkey = bytes(range(32, 48))
-    patch_index_data = make_archive_index([(pkey, len(pfrag), 0)])
+    pfrag2 = make_blte(b"patch-fragment-two-" + b"Q" * 29)
+    patch_archive = pfrag + pfrag2
+    pkey = hashlib.md5(pfrag).digest()
+    pkey2 = hashlib.md5(pfrag2).digest()
+    patch_index_data = make_archive_index([
+        (pkey, len(pfrag), 0),
+        (pkey2, len(pfrag2), len(pfrag)),
+    ])
     patch_archive_name = md5hex(patch_index_data[-0x1C:])
 
     # Loose file-index (offset_bytes=0), stored under its naming
@@ -286,6 +291,20 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        range_start = None
+        range_end = None
+        range_header = self.headers.get("Range")
+        if range_header and range_header.startswith("bytes="):
+            spec = range_header[len("bytes="):]
+            if "-" in spec:
+                left, right = spec.split("-", 1)
+                try:
+                    range_start = int(left)
+                    range_end = int(right) if right else len(data) - 1
+                except ValueError:
+                    range_start = None
+                    range_end = None
+
         if mode == "empty":
             # Fake success: HTTP 200 with an empty body, mimicking a
             # decommissioned CDN front end.
@@ -295,26 +314,52 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        if range_start is not None:
+            if (range_start < 0 or range_start >= len(data) or
+                    range_end < range_start):
+                self.send_response(416)
+                self.send_header("Content-Range",
+                                 "bytes */" + str(len(data)))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            payload = data[range_start:min(range_end + 1, len(data))]
+            status = 206
+        else:
+            payload = data
+            status = 200
+
         if mode == "truncate":
             # Simulated interruption: promise the full length, send
             # half, then slam the connection shut.
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(len(data)))
+            if status == 206:
+                self.send_header(
+                    "Content-Range",
+                    "bytes %d-%d/%d" %
+                    (range_start, range_start + len(payload) - 1, len(data)))
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             try:
-                self.wfile.write(data[: len(data) // 2])
+                self.wfile.write(payload[: len(payload) // 2])
                 self.wfile.flush()
                 self.connection.close()
             except OSError:
                 pass
             return
 
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header(
+                "Content-Range",
+                "bytes %d-%d/%d" %
+                (range_start, range_start + len(payload) - 1, len(data)))
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(payload)
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -330,9 +375,11 @@ class FixtureHandler(BaseHTTPRequestHandler):
         for prefix, subdir in (
             ("/tpr/test/config/", "config"),
             ("/tpr/test/data/", "data"),
+            ("/tpr/test/patch/", "patch"),
         ):
             if path.startswith(prefix):
-                name = path[len(prefix) + 6:]  # skip xx/yy/
+                rest = path[len(prefix):]
+                name = rest.split("/")[-1]
                 mode = "full"
                 if name.startswith("ee"):
                     mode = "empty"

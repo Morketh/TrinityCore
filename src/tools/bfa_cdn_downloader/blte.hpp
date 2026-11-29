@@ -45,4 +45,19 @@ namespace bfa_cdn_downloader
         long long expectedSize,
         VerificationLevel& level,
         std::string& errorOut);
+
+    // Decodes the complete BLTE object into memory and verifies every
+    // frame hash and the decoded byte count. CKey comparison is the
+    // caller's responsibility because it depends on the BuildConfig.
+    bool decodeBlteFile(
+        const std::string& path,
+        long long expectedDecodedSize,
+        std::vector<uint8_t>& decodedOut,
+        std::string& errorOut);
+
+    bool decodeBlteBuffer(
+        const std::vector<uint8_t>& encoded,
+        long long expectedDecodedSize,
+        std::vector<uint8_t>& decodedOut,
+        std::string& errorOut);
 }

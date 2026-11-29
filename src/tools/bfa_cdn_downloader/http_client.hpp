@@ -50,6 +50,7 @@ namespace bfa_cdn_downloader
         uint64_t bodyBytes;
         std::string contentType;
         bool tlsCertificateVerified;
+        std::string contentRange;
 
         HttpResult()
             : status(0),

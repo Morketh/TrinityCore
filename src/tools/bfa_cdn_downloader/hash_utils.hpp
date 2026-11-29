@@ -25,7 +25,8 @@ namespace bfa_cdn_downloader
     }
 
     inline bool computeMd5(
-        const std::vector<uint8_t>& data,
+        const void* data,
+        size_t size,
         unsigned char (&digest)[16])
     {
         EVP_MD_CTX* context = EVP_MD_CTX_new();
@@ -34,8 +35,7 @@ namespace bfa_cdn_downloader
             return false;
 
         bool ok = EVP_DigestInit_ex(context, EVP_md5(), nullptr) == 1 &&
-            EVP_DigestUpdate(
-                context, data.data(), data.size()) == 1;
+            EVP_DigestUpdate(context, data, size) == 1;
 
         unsigned int length = 0;
 
@@ -45,6 +45,13 @@ namespace bfa_cdn_downloader
 
         EVP_MD_CTX_free(context);
         return ok;
+    }
+
+    inline bool computeMd5(
+        const std::vector<uint8_t>& data,
+        unsigned char (&digest)[16])
+    {
+        return computeMd5(data.data(), data.size(), digest);
     }
 
     inline bool computeMd5Hex(

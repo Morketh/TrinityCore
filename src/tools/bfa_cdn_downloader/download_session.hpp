@@ -2,6 +2,7 @@
 
 #include "cdn_types.hpp"
 #include "cli.hpp"
+#include "progress.hpp"
 
 #include <ostream>
 #include <string>
@@ -64,12 +65,15 @@ namespace bfa_cdn_downloader
 
         bool discoverySucceeded;
         bool metadataChainResolved;
+        bool requiredFailure;
+        std::string completion;
         int exitCode;
 
         SessionResult()
             : exeSize(-1),
               discoverySucceeded(false),
               metadataChainResolved(false),
+              requiredFailure(false),
               exitCode(1)
         {
         }
@@ -83,7 +87,8 @@ namespace bfa_cdn_downloader
     bool runDownloadSession(
         const CliOptions& options,
         SessionResult& resultOut,
-        std::ostream& log);
+        std::ostream& log,
+        ProgressReporter* progress = nullptr);
 
     // Renders the machine-readable build/download manifest.
     std::string renderManifestJson(

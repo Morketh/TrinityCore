@@ -2,6 +2,7 @@
 #include "../download_session.hpp"
 #include "../file_backend.hpp"
 #include "../hash_utils.hpp"
+#include "../install_layout.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -156,7 +157,12 @@ namespace
         bool dryRun,
         ArchivePolicy archivePolicy,
         bool allowMissing = false,
-        ArchivePolicy patchArchivePolicy = ArchivePolicy::None)
+        ArchivePolicy patchArchivePolicy = ArchivePolicy::None,
+        size_t maxArchives = 0,
+        size_t maxArchiveFragments = 0,
+        const std::string& installDirectory = std::string(),
+        const std::string& cascSeedDirectory = std::string(),
+        size_t jobs = 1)
     {
         CliOptions options;
         options.exePath = exePath;
@@ -166,10 +172,16 @@ namespace
         options.verbose = false;
         options.timeoutSeconds = 15;
         options.archivePolicy = archivePolicy;
-        options.maxArchives = 0;
+        options.maxArchives = maxArchives;
         options.allowMissing = allowMissing;
         options.patchArchivePolicy = patchArchivePolicy;
         options.maxPatchArchives = 0;
+        options.maxArchiveFragments = maxArchiveFragments;
+        options.installDirectory = installDirectory.empty()
+            ? outputDirectory
+            : installDirectory;
+        options.cascSeedDirectory = cascSeedDirectory;
+        options.jobs = jobs;
 
         SessionRun run;
         std::ostringstream logStream;
@@ -182,14 +194,44 @@ namespace
         {
             std::string error;
 
-            if (makeDirectoriesRecursive(outputDirectory, error))
+            const std::string workspace = workspaceRoot(options);
+
+            if (makeDirectoriesRecursive(workspace, error))
             {
                 const std::string content = renderManifestJson(
                     options, run.result, currentUtcTimestamp());
                 std::vector<uint8_t> bytes(
                     content.begin(), content.end());
                 writeFileWhole(
-                    joinPath(outputDirectory, "manifest.json"),
+                    joinPath(workspace, "manifest.json"),
+                    bytes, error);
+            }
+        }
+
+        if (run.ran && !options.installDirectory.empty())
+        {
+            InstallResult install;
+            std::string error;
+            const bool installed = materializeInstallation(
+                options, run.result, install, error);
+
+            if (!installed)
+            {
+                run.result.exitCode = 1;
+                std::cout << "install failed: " << error << '\n';
+            }
+            else
+            {
+                const std::string content =
+                    renderInstallationManifest(
+                        options, run.result, install,
+                        currentUtcTimestamp());
+                std::vector<uint8_t> bytes(
+                    content.begin(), content.end());
+                writeFileWhole(
+                    joinPath(
+                        workspaceRoot(options),
+                        "install-manifest.json"),
                     bytes, error);
             }
         }
@@ -258,8 +300,8 @@ int main(int argc, char** argv)
             rootEntry->status == FileStatus::DryRun &&
             encodingEntry != nullptr &&
             encodingEntry->status == FileStatus::DryRun &&
-            pathExists(output + "/manifest.json") &&
-            !pathExists(output + "/cdn/config/" +
+            pathExists(output + "/.acquisition/manifest.json") &&
+            !pathExists(output + "/.acquisition/cdn/config/" +
                 info.at("root_hash").substr(0, 2) + "/" +
                 info.at("root_hash").substr(2, 2) + "/" +
                 info.at("root_hash"));
@@ -347,14 +389,14 @@ int main(int argc, char** argv)
             patchFileIndex != nullptr &&
             patchFileIndex->status == FileStatus::Failed &&
             patchFileIndex->purgedFromCdn &&
-            pathExists(output + "/" + encodingRelative) &&
+            pathExists(output + "/.acquisition/" + encodingRelative) &&
             result.summary.metadataFilesCompleted == 4 &&
             noTempFilesLeft(result, output) &&
-            fileContains(output + "/manifest.json",
+            fileContains(output + "/.acquisition/manifest.json",
                 "\"status\": \"downloaded\"") &&
-            fileContains(output + "/manifest.json",
+            fileContains(output + "/.acquisition/manifest.json",
                 "\"verification\": \"blte-frames\"") &&
-            fileContains(output + "/manifest.json",
+            fileContains(output + "/.acquisition/manifest.json",
                 "\"purged_from_cdn\": true");
 
         expect(ok,
@@ -364,6 +406,138 @@ int main(int argc, char** argv)
 
         if (!ok)
             std::cout << run.log << '\n';
+    }
+
+    // ---------------------------------------------------------
+    // Test 2b: client Data installation layout, separation, and
+    // idempotent materialization.
+    // ---------------------------------------------------------
+    {
+        const std::string output = workDirectory + "/install-stage";
+        const std::string install = workDirectory + "/client-data";
+        const SessionRun run = runSession(
+            exePath, output, false, ArchivePolicy::Limited,
+            false, ArchivePolicy::All, 1, 0, install);
+
+        const SessionResult& result = run.result;
+
+        const ManifestFileEntry* dataArchive = nullptr;
+        const ManifestFileEntry* patchArchive = nullptr;
+        const ManifestFileEntry* dataIndex = nullptr;
+        const ManifestFileEntry* patchIndex = nullptr;
+
+        for (size_t i = 0; i < result.files.size(); ++i)
+        {
+            const ManifestFileEntry& file = result.files[i];
+
+            if (file.logicalName.compare(0, 8, "archive-") == 0 &&
+                file.logicalName.find("-index-") == std::string::npos &&
+                file.status == FileStatus::Downloaded)
+                dataArchive = &file;
+
+            if (file.logicalName.compare(0, 14,
+                    "patch-archive-") == 0 &&
+                file.logicalName.find("-index-") == std::string::npos &&
+                file.status == FileStatus::Downloaded)
+                patchArchive = &file;
+
+            if (file.logicalName.compare(0, 14,
+                    "archive-index-") == 0 &&
+                file.status == FileStatus::Downloaded)
+                dataIndex = &file;
+
+            if (file.logicalName.compare(0, 20,
+                    "patch-archive-index-") == 0 &&
+                file.status == FileStatus::Downloaded)
+                patchIndex = &file;
+        }
+
+        const std::string buildConfigPath = install +
+            "/Data/config/" +
+            info.at("build_config_hash").substr(0, 2) + "/" +
+            info.at("build_config_hash").substr(2, 2) + "/" +
+            info.at("build_config_hash");
+
+        bool ok = run.ran &&
+            pathExists(install + "/.build.info") &&
+            pathExists(buildConfigPath) &&
+            pathExists(install + "/Data/indices/" +
+                info.at("file_index_hash") + ".index") &&
+            pathExists(install + "/Data/data") &&
+            pathExists(install + "/Data/patch") &&
+            pathExists(output + "/.acquisition/install-manifest.json") &&
+            dataArchive != nullptr &&
+            patchArchive != nullptr &&
+            dataIndex != nullptr &&
+            patchIndex != nullptr;
+
+        std::string dataName;
+        std::string patchName;
+
+        if (dataArchive != nullptr)
+        {
+            dataName = dataArchive->ekey;
+            ok = ok && !pathExists(
+                install + "/Data/data/" + dataName) &&
+                !pathExists(install + "/Data/patch/" + dataName);
+        }
+
+        if (patchArchive != nullptr)
+        {
+            patchName = patchArchive->ekey;
+            ok = ok && !pathExists(
+                install + "/Data/patch/" + patchName) &&
+                !pathExists(install + "/Data/data/" + patchName);
+        }
+
+        if (dataIndex != nullptr)
+        {
+            ok = ok && pathExists(
+                install + "/Data/indices/" + dataName +
+                ".index");
+        }
+
+        if (patchIndex != nullptr)
+        {
+            ok = ok && pathExists(
+                install + "/Data/indices/" + patchName +
+                ".index");
+        }
+
+        ok = ok &&
+            fileContains(output + "/.acquisition/install-manifest.json",
+                "\"state\": \"partial\"") &&
+            fileContains(output + "/.acquisition/install-manifest.json",
+                "\"data_archives_complete\": true") &&
+            fileContains(output + "/.acquisition/install-manifest.json",
+                "\"patch_archives_complete\": true") &&
+            !pathExists(install + "/Data/data/" + dataName + ".part") &&
+            !pathExists(install + "/Data/patch/" + patchName + ".part");
+
+        expect(ok,
+            "Client installation creates .build.info, Data/config, "
+            "Data/indices, Data/data and Data/patch with EKey names");
+
+        if (!ok)
+            std::cout << run.log << '\n';
+
+        const SessionRun second = runSession(
+            exePath, output, false, ArchivePolicy::Limited,
+            false, ArchivePolicy::All, 1, 0, install);
+
+        const bool secondOk = second.ran &&
+            second.result.exitCode == 0 &&
+            pathExists(install + "/.build.info") &&
+            fileContains(output + "/.acquisition/install-manifest.json",
+                "\"status\": \"reused\"") &&
+            fileContains(output + "/.acquisition/install-manifest.json",
+                "\"state\": \"partial\"");
+
+        expect(secondOk,
+            "Repeated installation is idempotent and reuses files");
+
+        if (!secondOk)
+            std::cout << second.log << '\n';
     }
 
     // ---------------------------------------------------------
@@ -399,7 +573,7 @@ int main(int argc, char** argv)
     // ---------------------------------------------------------
     {
         const std::string output = workDirectory + "/full";
-        const std::string encodingPath = output + "/cdn/config/" +
+        const std::string encodingPath = output + "/.acquisition/cdn/config/" +
             info.at("encoding_hash").substr(0, 2) + "/" +
             info.at("encoding_hash").substr(2, 2) + "/" +
             info.at("encoding_hash");
@@ -480,7 +654,7 @@ int main(int argc, char** argv)
                 VerificationLevel::ArchiveFragments &&
             archiveEntry->actualSize ==
                 strtoll(info.at("archive_size").c_str(), nullptr, 10) &&
-            pathExists(output + "/" + archiveRelative) &&
+            pathExists(output + "/.acquisition/" + archiveRelative) &&
             emptyIndex != nullptr &&
             emptyIndex->status == FileStatus::Failed &&
             truncIndex != nullptr &&
@@ -489,7 +663,7 @@ int main(int argc, char** argv)
             purgedIndex->status == FileStatus::Failed &&
             purgedIndex->purgedFromCdn &&
             noTempFilesLeft(result, output) &&
-            fileContains(output + "/manifest.json",
+            fileContains(output + "/.acquisition/manifest.json",
                 "\"status\": \"failed\"");
 
         expect(ok,
@@ -500,11 +674,11 @@ int main(int argc, char** argv)
             std::cout << run.log << '\n';
 
         // The failed archive data files must not exist at all.
-        const std::string emptyArchivePath = output + "/cdn/data/" +
+        const std::string emptyArchivePath = output + "/.acquisition/cdn/data/" +
             info.at("empty_archive_name").substr(0, 2) + "/" +
             info.at("empty_archive_name").substr(2, 2) + "/" +
             info.at("empty_archive_name");
-        const std::string truncArchivePath = output + "/cdn/data/" +
+        const std::string truncArchivePath = output + "/.acquisition/cdn/data/" +
             info.at("trunc_archive_name").substr(0, 2) + "/" +
             info.at("trunc_archive_name").substr(2, 2) + "/" +
             info.at("trunc_archive_name");
@@ -512,6 +686,230 @@ int main(int argc, char** argv)
         expect(!pathExists(emptyArchivePath) &&
             !pathExists(truncArchivePath),
             "No partial or unverified archive data published");
+    }
+
+    // ---------------------------------------------------------
+    // Test 5b: bounded fragment acquisition is partial, leaves a
+    // resumable work file, and a repeated run skips verified data.
+    // ---------------------------------------------------------
+    {
+        const std::string output = workDirectory + "/arch_limit";
+        const std::string archiveName = info.at("archive_name");
+        const std::string archiveRelative =
+            "cdn/data/" + archiveName.substr(0, 2) + "/" +
+            archiveName.substr(2, 2) + "/" + archiveName;
+        const SessionRun first = runSession(
+            exePath, output, false, ArchivePolicy::Limited,
+            false, ArchivePolicy::None, 1, 1);
+        const ManifestFileEntry* firstEntry =
+            findFileEntry(first.result,
+                "archive-" + archiveName);
+        const SessionRun second = runSession(
+            exePath, output, false, ArchivePolicy::Limited,
+            false, ArchivePolicy::None, 1, 1);
+        const ManifestFileEntry* secondEntry =
+            findFileEntry(second.result,
+                "archive-" + archiveName);
+
+        bool firstAttemptIsRange = false;
+        if (firstEntry != nullptr && !firstEntry->attempts.empty())
+        {
+            for (size_t i = 0;
+                i < firstEntry->attempts.size(); ++i)
+            {
+                if (firstEntry->attempts[i].status == 206 &&
+                    !firstEntry->attempts[i].contentRange.empty() &&
+                    firstEntry->attempts[i].bytesRequested > 0 &&
+                    firstEntry->attempts[i].bytesReceived ==
+                        firstEntry->attempts[i].bytesRequested)
+                {
+                    firstAttemptIsRange = true;
+                }
+            }
+        }
+
+        const std::string partPath =
+            output + "/.acquisition/" + archiveRelative + ".part";
+        std::vector<uint8_t> partBytes;
+        std::string partError;
+        bool corruptSameSize = false;
+        bool truncatedPart = false;
+
+        if (readFileWhole(partPath, partBytes, partError) &&
+            partBytes.size() > 2)
+        {
+            const size_t originalSize = partBytes.size();
+            partBytes[1] ^= 0xFF;
+            corruptSameSize =
+                writeFileWhole(partPath, partBytes, partError) &&
+                partBytes.size() == originalSize;
+        }
+
+        const SessionRun third = runSession(
+            exePath, output, false, ArchivePolicy::Limited,
+            false, ArchivePolicy::None, 1, 1);
+        const ManifestFileEntry* thirdEntry =
+            findFileEntry(third.result,
+                "archive-" + archiveName);
+        bool thirdReacquired = false;
+        bool thirdRejected = false;
+        if (thirdEntry != nullptr)
+        {
+            for (size_t i = 0; i < thirdEntry->attempts.size(); ++i)
+            {
+                if (thirdEntry->attempts[i].status == 206 &&
+                    thirdEntry->attempts[i].bytesReceived ==
+                        thirdEntry->attempts[i].bytesRequested)
+                    thirdReacquired = true;
+                if (thirdEntry->attempts[i].verification ==
+                    "existing-fragment-rejected")
+                    thirdRejected = true;
+            }
+        }
+
+        if (readFileWhole(partPath, partBytes, partError) &&
+            partBytes.size() > 2)
+        {
+            partBytes.resize(partBytes.size() / 2);
+            truncatedPart =
+                writeFileWhole(partPath, partBytes, partError);
+        }
+
+        const SessionRun fourth = runSession(
+            exePath, output, false, ArchivePolicy::Limited,
+            false, ArchivePolicy::None, 1, 1);
+        const ManifestFileEntry* fourthEntry =
+            findFileEntry(fourth.result,
+                "archive-" + archiveName);
+        bool fourthReacquired = false;
+        bool fourthRejected = false;
+        if (fourthEntry != nullptr)
+        {
+            for (size_t i = 0; i < fourthEntry->attempts.size(); ++i)
+            {
+                if (fourthEntry->attempts[i].status == 206 &&
+                    fourthEntry->attempts[i].bytesReceived ==
+                        fourthEntry->attempts[i].bytesRequested)
+                    fourthReacquired = true;
+                if (fourthEntry->attempts[i].verification ==
+                    "existing-fragment-rejected")
+                    fourthRejected = true;
+            }
+        }
+
+        bool secondIsExisting = false;
+        if (secondEntry != nullptr)
+        {
+            for (size_t i = 0;
+                i < secondEntry->attempts.size(); ++i)
+            {
+                if (secondEntry->attempts[i].verification ==
+                    "existing-fragment")
+                    secondIsExisting = true;
+            }
+        }
+
+        const bool ok = first.ran && second.ran &&
+            first.result.exitCode == 0 &&
+            first.result.completion == "partial" &&
+            firstEntry != nullptr &&
+            firstEntry->status == FileStatus::Partial &&
+            firstAttemptIsRange &&
+            pathExists(output + "/.acquisition/" + archiveRelative + ".part") &&
+            !pathExists(output + "/.acquisition/" + archiveRelative) &&
+            second.result.exitCode == 0 &&
+            second.result.completion == "partial" &&
+            secondEntry != nullptr &&
+            secondEntry->status == FileStatus::Partial &&
+            secondIsExisting &&
+            corruptSameSize && truncatedPart &&
+            third.ran && fourth.ran &&
+            thirdEntry != nullptr &&
+            fourthEntry != nullptr &&
+            thirdEntry->status == FileStatus::Partial &&
+            fourthEntry->status == FileStatus::Partial &&
+            thirdReacquired && fourthReacquired &&
+            thirdRejected && fourthRejected;
+
+        expect(ok,
+            "Bounded archive fragments are range-verified, partial, "
+            "resumable, and idempotent");
+
+        if (!ok)
+        {
+            std::cout << first.log << '\n' << second.log << '\n'
+                << third.log << '\n' << fourth.log << '\n';
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Test 5c: a corrupt existing patch fragment is rejected by
+    // its indexed MD5 and reacquired.
+    // ---------------------------------------------------------
+    {
+        const std::string output = workDirectory + "/arch_patch_limit";
+        const std::string patchName = info.at("patch_archive_name");
+        const std::string patchRelative =
+            "cdn/data/" + patchName.substr(0, 2) + "/" +
+            patchName.substr(2, 2) + "/" + patchName;
+        const SessionRun first = runSession(
+            exePath, output, false, ArchivePolicy::None,
+            false, ArchivePolicy::All, 0, 1);
+        const std::string partPath =
+            output + "/.acquisition/" + patchRelative + ".part";
+
+        std::vector<uint8_t> partBytes;
+        std::string partError;
+        bool corruptSameSize = false;
+
+        if (readFileWhole(partPath, partBytes, partError) &&
+            partBytes.size() > 2)
+        {
+            const size_t originalSize = partBytes.size();
+            partBytes[1] ^= 0xFF;
+            corruptSameSize =
+                writeFileWhole(partPath, partBytes, partError) &&
+                partBytes.size() == originalSize;
+        }
+
+        const SessionRun second = runSession(
+            exePath, output, false, ArchivePolicy::None,
+            false, ArchivePolicy::All, 0, 1);
+        const ManifestFileEntry* entry =
+            findFileEntry(second.result,
+                "patch-archive-" + patchName);
+        bool reacquired = false;
+        bool rejected = false;
+        if (entry != nullptr)
+        {
+            for (size_t i = 0; i < entry->attempts.size(); ++i)
+            {
+                if (entry->attempts[i].status == 206 &&
+                    entry->attempts[i].bytesReceived ==
+                        entry->attempts[i].bytesRequested)
+                    reacquired = true;
+                if (entry->attempts[i].verification ==
+                    "existing-fragment-rejected")
+                    rejected = true;
+            }
+        }
+
+        const bool ok = first.ran && second.ran && corruptSameSize &&
+            first.result.exitCode == 0 &&
+            second.result.exitCode == 0 &&
+            entry != nullptr &&
+            entry->status == FileStatus::Partial &&
+            reacquired && rejected &&
+            !pathExists(output + "/.acquisition/" + patchRelative);
+
+        expect(ok,
+            "Corrupt existing patch fragment is rejected and "
+            "reacquired");
+
+        if (!ok)
+        {
+            std::cout << first.log << '\n' << second.log << '\n';
+        }
     }
 
     // ---------------------------------------------------------
@@ -608,6 +1006,49 @@ int main(int argc, char** argv)
 
         if (!ok)
             std::cout << run.log << '\n';
+    }
+
+    // ---------------------------------------------------------
+    // Test 5c: parallel fragment transfer produces identical bytes.
+    // ---------------------------------------------------------
+    {
+        const std::string archiveName = info.at("archive_name");
+        const std::string archiveRelative =
+            "cdn/data/" + archiveName.substr(0, 2) + "/" +
+            archiveName.substr(2, 2) + "/" + archiveName;
+        const std::string serialOutput = workDirectory + "/arch_serial";
+        const std::string parallelOutput =
+            workDirectory + "/arch_parallel";
+
+        const SessionRun serial = runSession(
+            exePath, serialOutput, false, ArchivePolicy::All,
+            false, ArchivePolicy::None, 1, 0, std::string(),
+            std::string(), 1);
+        const SessionRun parallel = runSession(
+            exePath, parallelOutput, false, ArchivePolicy::All,
+            false, ArchivePolicy::None, 1, 0, std::string(),
+            std::string(), 4);
+
+        std::vector<uint8_t> serialBytes;
+        std::vector<uint8_t> parallelBytes;
+        std::string readError;
+
+        const bool readOk =
+            readFileWhole(
+                serialOutput + "/.acquisition/" + archiveRelative,
+                serialBytes, readError) &&
+            readFileWhole(
+                parallelOutput + "/.acquisition/" + archiveRelative,
+                parallelBytes, readError);
+
+        expect(serial.ran && parallel.ran && readOk &&
+                !serialBytes.empty() &&
+                serialBytes == parallelBytes,
+            "Parallel fragment acquisition (jobs=4) produces identical "
+            "archive bytes");
+
+        if (!readOk)
+            std::cout << readError << '\n';
     }
 
     std::cout << "\nPassed: " << passedCount

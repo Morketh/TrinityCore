@@ -553,6 +553,7 @@ namespace bfa_cdn_downloader
             bool chunked;
             std::string location;
             std::string contentType;
+            std::string contentRange;
 
             ResponseHeaders()
                 : status(0),
@@ -814,10 +815,15 @@ namespace bfa_cdn_downloader
                 {
                     headers.contentType = value;
                 }
+                else if (name == "content-range")
+                {
+                    headers.contentRange = value;
+                }
             }
 
             result.status = headers.status;
             result.contentType = headers.contentType;
+            result.contentRange = headers.contentRange;
 
             const bool redirect =
                 headers.status == 301 || headers.status == 302 ||

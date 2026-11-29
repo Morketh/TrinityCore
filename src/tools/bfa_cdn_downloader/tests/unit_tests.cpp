@@ -1,18 +1,26 @@
+#include "../archive_acquisition.hpp"
 #include "../blte.hpp"
 #include "../casc_index.hpp"
+#include "../casc_storage.hpp"
 #include "../cdn_types.hpp"
 #include "../cli.hpp"
 #include "../download_session.hpp"
+#include "../encoding_table.hpp"
 #include "../exe_discovery.hpp"
 #include "../file_backend.hpp"
 #include "../hash_utils.hpp"
+#include "../jenkins_hash.hpp"
 #include "../http_client.hpp"
 #include "../ngdp_parse.hpp"
+#include "../ngdp_routes.hpp"
+#include "../progress.hpp"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -676,6 +684,63 @@ namespace
             "Index naming mismatch and footer corruption rejected");
     }
 
+    void testArchivePlanningAndRoutes()
+    {
+        ArchiveIndexInfo index;
+        index.footer.offsetBytes = 4;
+
+        ArchiveIndexEntry first;
+        first.key.assign(16, 0x11);
+        first.encodedSize = 50;
+        first.archiveOffset = 0;
+        index.entries.push_back(first);
+
+        ArchiveIndexEntry second;
+        second.key.assign(16, 0x22);
+        second.encodedSize = 100;
+        second.archiveOffset = 200;
+        index.entries.push_back(second);
+
+        ArchiveIndexEntry duplicate = first;
+        index.entries.push_back(duplicate);
+
+        std::vector<ArchiveFragmentPlan> plan;
+        std::string error;
+        const bool planned = buildArchiveFragmentPlan(
+            index, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "data",
+            "cdn/data/aa/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            plan, error);
+
+        expect(planned && plan.size() == 2 &&
+            plan[0].offset == 0 && plan[0].size == 50 &&
+            plan[1].offset == 200 && plan[1].size == 100 &&
+            plan[0].requiredRange == "bytes 0-49",
+            "Archive fragment plan is deterministic and deduplicated");
+
+        uint64_t start = 0;
+        uint64_t end = 0;
+        uint64_t total = 0;
+        expect(parseContentRange("bytes 10-19/100", start, end, total) &&
+            start == 10 && end == 19 && total == 100,
+            "Content-Range parser accepts an exact range");
+        expect(!parseContentRange("bytes 20-19/100", start, end, total),
+            "Content-Range parser rejects an inverted range");
+        expect(!parseContentRange("items 1-2/3", start, end, total),
+            "Content-Range parser rejects a bad unit");
+
+        const std::string archive =
+            "0123456789abcdef0123456789abcdef";
+        expect(dataArchivePayloadUrl("http://host", archive) ==
+                "http://host/data/01/23/" + archive &&
+            patchArchivePayloadUrl("http://host", archive) ==
+                "http://host/patch/01/23/" + archive &&
+            dataArchiveIndexUrl("http://host", archive) ==
+                "http://host/data/01/23/" + archive + ".index" &&
+            patchArchiveIndexUrl("http://host", archive) ==
+                "http://host/patch/01/23/" + archive + ".index",
+            "Data and patch archive routes are constructed distinctly");
+    }
+
     void testMd5Utilities()
     {
         // RFC 1321 test vector.
@@ -730,7 +795,15 @@ namespace
         entry.actualSize = 105;
         entry.verification = VerificationLevel::BlteFrames;
         entry.status = FileStatus::Downloaded;
-        entry.detail = "quote\" and backslash\\ test";
+                ManifestAttempt attempt;
+        attempt.url = "http://cdn.test/config/ab/cd/abcdef";
+        attempt.status = 206;
+        attempt.contentRange = "bytes 0-104/105";
+        attempt.bytesReceived = 105;
+        attempt.verification = "blte-frames";
+        entry.attempts.push_back(attempt);
+
+entry.detail = "quote\" and backslash\\ test";
         result.files.push_back(entry);
 
         result.warnings.push_back("warning text");
@@ -754,8 +827,21 @@ namespace
                 std::string::npos &&
             json.find("\"dry_run\": true") != std::string::npos;
 
+        const bool hasAttempt =
+            json.find("\"attempts\": [") != std::string::npos &&
+            json.find("\"http_status\": 206") != std::string::npos &&
+            json.find("\"content_range\": \"bytes 0-104/105\"") !=
+                std::string::npos &&
+            json.find("\"bytes_received\": 105") != std::string::npos &&
+            json.find("\"verification_result\": \"blte-frames\"") !=
+                std::string::npos;
+
         expect(hasCore,
             "Manifest renders identity, files, escaping, and flags");
+
+        expect(hasAttempt,
+            "Manifest preserves per-attempt URL, status, range, "
+            "bytes, and verification result");
     }
 
     // ------------------------------------------------------------
@@ -909,6 +995,26 @@ namespace
         const CliParseResult badPatchResult =
             parseCliOptions(4, badPatch, options10, error);
 
+        char* patchIndexes[] = {
+            const_cast<char*>("bfa_cdn_downloader"),
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--with-patch-indexes")
+        };
+        CliOptions options11;
+        const CliParseResult patchIndexesResult =
+            parseCliOptions(4, patchIndexes, options11, error);
+
+        char* maxFragments[] = {
+            const_cast<char*>("bfa_cdn_downloader"),
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--max-archive-fragments=3")
+        };
+        CliOptions options12;
+        const CliParseResult maxFragmentsResult =
+            parseCliOptions(4, maxFragments, options12, error);
+
         expect(newFlagsResult == CliParseResult::Ok &&
             options8.allowMissing &&
             options8.patchArchivePolicy == ArchivePolicy::All &&
@@ -917,11 +1023,530 @@ namespace
             options9.patchArchivePolicy == ArchivePolicy::Limited &&
             options9.maxPatchArchives == 3 &&
             !options9.allowMissing &&
-            badPatchResult == CliParseResult::Error,
-            "CLI parses --allow-missing and --with-patch-archives");
+            badPatchResult == CliParseResult::Error &&
+            patchIndexesResult == CliParseResult::Ok &&
+            options11.withPatchIndexes &&
+            maxFragmentsResult == CliParseResult::Ok &&
+            options12.maxArchiveFragments == 3,
+            "CLI parses --allow-missing, --with-patch-archives, "
+            "--with-patch-indexes");
+
+        char* installArgs[] = {
+            const_cast<char*>("bfa_cdn_downloader"),
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--install-dir"),
+            const_cast<char*>("/tmp/client-data"),
+            const_cast<char*>("--casc-seed-data"),
+            const_cast<char*>("/tmp/seed")
+        };
+        CliOptions options13;
+        const CliParseResult installResult =
+            parseCliOptions(7, installArgs, options13, error);
+
+        expect(installResult == CliParseResult::Ok &&
+            options13.installDirectory == "/tmp/client-data" &&
+            options13.cascSeedDirectory == "/tmp/seed",
+            "CLI parses --install-dir and --casc-seed-data");
+
+        // --jobs / --jobs= / --tui / --headless.
+        char* jobsArgs[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--jobs"), const_cast<char*>("6"),
+            const_cast<char*>("--tui")
+        };
+        CliOptions optionsJobs;
+        const CliParseResult jobsResult =
+            parseCliOptions(6, jobsArgs, optionsJobs, error);
+
+        char* jobsEqualsArgs[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--jobs=8"),
+            const_cast<char*>("--headless")
+        };
+        CliOptions optionsJobsEquals;
+        const CliParseResult jobsEqualsResult =
+            parseCliOptions(5, jobsEqualsArgs, optionsJobsEquals, error);
+
+        char* badJobsArgs[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--jobs=0")
+        };
+        CliOptions optionsBadJobs;
+        const CliParseResult badJobsResult =
+            parseCliOptions(4, badJobsArgs, optionsBadJobs, error);
+
+        char* bothModesArgs[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--tui"),
+            const_cast<char*>("--headless")
+        };
+        CliOptions optionsBothModes;
+        const CliParseResult bothModesResult =
+            parseCliOptions(5, bothModesArgs, optionsBothModes, error);
+
+        char* syntheticOnly[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--casc-synthetic-metadata")
+        };
+        CliOptions optionsSyntheticOnly;
+        const CliParseResult syntheticOnlyResult =
+            parseCliOptions(4, syntheticOnly, optionsSyntheticOnly, error);
+
+        char* syntheticOk[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--casc-storage"),
+            const_cast<char*>("/tmp/storage"),
+            const_cast<char*>("--casc-synthetic-metadata")
+        };
+        CliOptions optionsSyntheticOk;
+        const CliParseResult syntheticOkResult =
+            parseCliOptions(6, syntheticOk, optionsSyntheticOk, error);
+
+        expect(syntheticOnlyResult == CliParseResult::Ok &&
+                syntheticOkResult == CliParseResult::Ok &&
+                optionsSyntheticOnly.cascStorageDirectory == "bfa_cdn_output" &&
+                optionsSyntheticOk.cascSyntheticMetadata,
+            "CLI defaults local CASC storage to the game root");
+
+        char* reconstructOnly[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--casc-reconstruct-archive-headers")
+        };
+        CliOptions optionsReconstructOnly;
+        const CliParseResult reconstructOnlyResult = parseCliOptions(
+            4, reconstructOnly, optionsReconstructOnly, error);
+
+        char* reconstructOk[] = {
+            argvStorage[0],
+            const_cast<char*>("--exe"),
+            const_cast<char*>("/tmp/x"),
+            const_cast<char*>("--casc-storage"),
+            const_cast<char*>("/tmp/storage"),
+            const_cast<char*>("--casc-reconstruct-archive-headers")
+        };
+        CliOptions optionsReconstructOk;
+        const CliParseResult reconstructOkResult = parseCliOptions(
+            6, reconstructOk, optionsReconstructOk, error);
+
+        expect(reconstructOnlyResult == CliParseResult::Ok &&
+                reconstructOkResult == CliParseResult::Ok &&
+                optionsReconstructOk.cascReconstructArchiveHeaders &&
+                !optionsReconstructOk.cascSyntheticMetadata,
+            "CLI keeps reconstruction independent and defaults its "
+            "storage to the game root");
+
+        expect(jobsResult == CliParseResult::Ok &&
+                optionsJobs.jobs == 6 && optionsJobs.tui &&
+                !optionsJobs.headless &&
+                jobsEqualsResult == CliParseResult::Ok &&
+                optionsJobsEquals.jobs == 8 &&
+                optionsJobsEquals.headless &&
+                badJobsResult == CliParseResult::Error &&
+                bothModesResult == CliParseResult::Error,
+            "CLI parses --jobs/--tui/--headless and rejects bad values");
 
         for (size_t i = 0; i < count; ++i)
             delete[] argvStorage[i];
+    }
+
+    std::vector<uint8_t> decodeHexBytes(const std::string& text)
+    {
+        std::vector<uint8_t> out;
+
+        for (size_t i = 0; i + 1 < text.size(); i += 2)
+        {
+            int value = 0;
+
+            for (size_t half = 0; half < 2; ++half)
+            {
+                const char digit = text[i + half];
+                int nibble = digit - '0';
+
+                if (digit >= 'a' && digit <= 'f')
+                    nibble = digit - 'a' + 10;
+                else if (digit >= 'A' && digit <= 'F')
+                    nibble = digit - 'A' + 10;
+
+                value = (value << 4) | nibble;
+            }
+
+            out.push_back(static_cast<uint8_t>(value));
+        }
+
+        return out;
+    }
+
+    void testRateEstimator()
+    {
+        using bfa_cdn_downloader::RateEstimator;
+
+        {
+            RateEstimator estimator;
+            uint64_t bytes = 0;
+
+            for (int second = 0; second <= 40; ++second)
+            {
+                estimator.update(static_cast<double>(second), bytes);
+                bytes += 1000;
+            }
+
+            expect(estimator.rate() > 900.0 && estimator.rate() < 1100.0,
+                "ETA: stable throughput converges to the true rate");
+            expect(estimator.state(40.0) == RateEstimator::State::Stable,
+                "ETA: state is stable after the history threshold");
+
+            const double eta = estimator.etaSeconds(10000, 40.0);
+            expect(eta > 9.0 && eta < 11.0,
+                "ETA: ten seconds of work at 1 KB/s reports ten seconds");
+        }
+
+        {
+            RateEstimator estimator;
+            uint64_t bytes = 0;
+
+            for (int second = 0; second <= 20; ++second)
+            {
+                estimator.update(static_cast<double>(second), bytes);
+                bytes += 1000;
+            }
+
+            const double before = estimator.etaSeconds(100000, 20.0);
+            estimator.update(25.0, bytes + 100000);
+            const double after = estimator.etaSeconds(100000 - 100000, 25.0);
+
+            expect(before > 50.0 && before < 150.0,
+                "ETA: baseline estimate is sane before the burst");
+            expect(after == 0.0,
+                "ETA: a completed workload reports completion, not a "
+                "division");
+            expect(estimator.rate() < 20000.0,
+                "ETA: a single burst does not multiply the smoothed rate");
+        }
+
+        {
+            RateEstimator estimator;
+            uint64_t bytes = 0;
+
+            for (int second = 0; second <= 20; ++second)
+            {
+                estimator.update(static_cast<double>(second), bytes);
+                bytes += 1000;
+            }
+
+            for (int second = 21; second <= 90; ++second)
+            {
+                estimator.update(static_cast<double>(second), bytes);
+                bytes += 200;
+            }
+
+            expect(estimator.rate() < 400.0,
+                "ETA: sustained slowdown moves the smoothed rate");
+            expect(estimator.etaSeconds(100000, 90.0) > 200.0,
+                "ETA: the estimate reflects the new sustained rate");
+        }
+
+        {
+            RateEstimator estimator;
+            estimator.update(0.0, 0);
+            estimator.update(5.0, 5000);
+
+            expect(estimator.state(5.0) ==
+                    RateEstimator::State::Estimating,
+                "ETA: no confident estimate before the history threshold");
+            expect(estimator.etaSeconds(5000, 5.0) < 0.0,
+                "ETA: startup returns unknown instead of a number");
+            expect(estimator.state(12.0) ==
+                    RateEstimator::State::Provisional,
+                "ETA: a provisional estimate follows the threshold");
+        }
+
+        {
+            RateEstimator estimator;
+            uint64_t bytes = 0;
+
+            for (int second = 0; second <= 30; ++second)
+            {
+                estimator.update(static_cast<double>(second), bytes);
+                bytes += 500;
+            }
+
+            const double one = estimator.etaSeconds(5000, 30.0);
+            const double two = estimator.etaSeconds(10000, 30.0);
+
+            expect(two > one * 1.9 && two < one * 2.1,
+                "ETA: discovered workload scales the estimate");
+        }
+
+        {
+            RateEstimator estimator;
+            estimator.update(0.0, 1000);
+            estimator.update(20.0, 1000);
+            estimator.update(40.0, 1000);
+
+            const double eta = estimator.etaSeconds(5000, 40.0);
+
+            expect(eta < 0.0, "ETA: no progress means no estimate");
+            expect(estimator.rate() == 0.0,
+                "ETA: a stalled transfer has a zero rate, not NaN");
+        }
+
+        {
+            RateEstimator estimator;
+            estimator.update(0.0, 0);
+
+            const double eta = estimator.etaSeconds(0, 0.0);
+
+            expect(eta == 0.0,
+                "ETA: zero remaining work is completion before any sample");
+        }
+    }
+
+    void testOutputContract()
+    {
+        auto parse = [](std::vector<std::string>& args,
+                        bfa_cdn_downloader::CliOptions& options,
+                        std::string& error) {
+            std::vector<char*> argv;
+
+            for (size_t i = 0; i < args.size(); ++i)
+                argv.push_back(&args[i][0]);
+
+            return bfa_cdn_downloader::parseCliOptions(
+                static_cast<int>(argv.size()), argv.data(), options,
+                error);
+        };
+
+        std::string error;
+
+        {
+            std::vector<std::string> args = {
+                "prog", "--exe", "/tmp/x", "--output", "/tmp/game" };
+            bfa_cdn_downloader::CliOptions options;
+
+            expect(parse(args, options, error) ==
+                       bfa_cdn_downloader::CliParseResult::Ok &&
+                   options.installDirectory == "/tmp/game" &&
+                   bfa_cdn_downloader::workspaceRoot(options) ==
+                       "/tmp/game/.acquisition",
+                "Layout: --output defaults the game root and the workspace");
+        }
+
+        {
+            std::vector<std::string> args = {
+                "prog", "--exe", "/tmp/x", "--output", "/tmp/game",
+                "--casc-synthetic-metadata" };
+            bfa_cdn_downloader::CliOptions options;
+
+            expect(parse(args, options, error) ==
+                       bfa_cdn_downloader::CliParseResult::Ok &&
+                   options.cascStorageDirectory == "/tmp/game",
+                "Layout: storage defaults to the game root");
+        }
+
+        {
+            std::vector<std::string> args = {
+                "prog", "--exe", "/tmp/x", "--output", "/tmp/game",
+                "--work-dir", "/tmp/work" };
+            bfa_cdn_downloader::CliOptions options;
+
+            expect(parse(args, options, error) ==
+                       bfa_cdn_downloader::CliParseResult::Ok &&
+                   bfa_cdn_downloader::workspaceRoot(options) == "/tmp/work",
+                "Layout: --work-dir overrides the workspace");
+        }
+
+        {
+            std::vector<std::string> args = {
+                "prog", "--exe", "/tmp/x", "--output", "/tmp/game",
+                "--work-dir", "/tmp/work", "--install-dir",
+                "/tmp/work/root" };
+            bfa_cdn_downloader::CliOptions options;
+
+            expect(parse(args, options, error) ==
+                       bfa_cdn_downloader::CliParseResult::Error,
+                "Layout: an install root inside the workspace is rejected");
+        }
+
+        {
+            std::vector<std::string> args = {
+                "prog", "--exe", "/tmp/x", "--output", "/tmp/game",
+                "--install-dir", "/tmp/other",
+                "--casc-storage", "/tmp/other" };
+            bfa_cdn_downloader::CliOptions options;
+
+            expect(parse(args, options, error) ==
+                       bfa_cdn_downloader::CliParseResult::Ok &&
+                   options.installDirectory == "/tmp/other" &&
+                   options.cascStorageDirectory == "/tmp/other" &&
+                   bfa_cdn_downloader::workspaceRoot(options) ==
+                       "/tmp/game/.acquisition",
+                "Layout: an explicit install root keeps the workspace in "
+                "--output");
+        }
+    }
+
+    void testSyntheticRecordHeader()
+    {
+        const std::string ekey = "53d56e3aa27aeace3a67f7aa68955326";
+        const uint32_t encodedSize = 28341851;
+        const std::vector<uint8_t> header =
+            buildSyntheticRecordHeader(ekey, encodedSize);
+        const std::vector<uint8_t> ekeyBytes = decodeHexBytes(ekey);
+
+        expect(header.size() == 30, "Synthetic header is 30 bytes");
+
+        bool reversed = header.size() == 30;
+
+        for (size_t i = 0; i < 16 && reversed; ++i)
+        {
+            if (header[i] != ekeyBytes[15 - i])
+                reversed = false;
+        }
+
+        expect(reversed,
+            "Synthetic header stores the EKey byte-reversed");
+
+        const uint32_t storedSize =
+            static_cast<uint32_t>(header[16]) |
+            (static_cast<uint32_t>(header[17]) << 8) |
+            (static_cast<uint32_t>(header[18]) << 16) |
+            (static_cast<uint32_t>(header[19]) << 24);
+
+        expect(storedSize == encodedSize,
+            "Synthetic header encodes the local record size");
+
+        expect(header[20] == 0 && header[21] == 0,
+            "Synthetic header field_14 and field_15 are zero");
+
+        const uint32_t storedJenkins =
+            static_cast<uint32_t>(header[22]) |
+            (static_cast<uint32_t>(header[23]) << 8) |
+            (static_cast<uint32_t>(header[24]) << 16) |
+            (static_cast<uint32_t>(header[25]) << 24);
+
+        expect(storedJenkins == jenkins::hashlittle(
+                   header.data(), 22, kCascJenkinsInitval),
+            "Synthetic header Jenkins hash uses initval 0x3D6BE971");
+
+        expect(header[26] == 0 && header[27] == 0 &&
+                header[28] == 0 && header[29] == 0,
+            "Synthetic header checksum is zero");
+
+        expect(buildSyntheticRecordHeader("not-hex", 10).empty(),
+            "Synthetic header rejects an invalid EKey");
+    }
+
+    void testSyntheticManifest()
+    {
+        CliOptions options;
+        options.outputDirectory = "/stage";
+        options.cascStorageDirectory = "/storage";
+
+        SessionResult result;
+        result.versions.versionsName = "test";
+        result.buildConfigHash = std::string(32, 'a');
+        result.cdnConfigHash = std::string(32, 'b');
+
+        CascStorageResult storage;
+        storage.enabled = true;
+        storage.state = "complete";
+        storage.storageKind =
+            "CascLib-compatible synthetic-header storage";
+        storage.syntheticWritten = 1;
+
+        CascSyntheticRecordInfo record;
+        record.role = "root";
+        record.ckey = std::string(32, 'c');
+        record.ekey = std::string(32, 'd');
+        record.decodedSize = 10;
+        record.cdnEncodedSize = 8;
+        record.localRecordSize = 38;
+        record.jenkinsOk = true;
+        record.checksumHex = "00000000";
+        record.checksumStatus =
+            "unavailable: original CDN archive offset is unknown; "
+            "checksum zeroed";
+        record.verification = "decoded MD5 equals CKey";
+        record.reason = "loose CDN object";
+        storage.syntheticRecords.push_back(record);
+
+        const std::string json = renderCascStorageManifest(
+            options, result, storage, "2026-11-28T00:00:00Z");
+
+        expect(json.find("\"storage_kind\": "
+                   "\"CascLib-compatible synthetic-header storage\"") !=
+                std::string::npos,
+            "Manifest labels synthetic-header storage");
+
+        expect(json.find("\"native_compatibility\": \"not claimed") !=
+                std::string::npos,
+            "Manifest makes no native-compatibility claim");
+
+        expect(json.find("\"role\": \"root\"") != std::string::npos &&
+                json.find("\"checksum\": \"00000000\"") !=
+                    std::string::npos &&
+                json.find("\"checksum_status\": \"unavailable") !=
+                    std::string::npos &&
+                json.find("\"jenkins\": \"verified\"") !=
+                    std::string::npos,
+            "Manifest records every synthetic record field");
+    }
+
+    void testProgressReporter()
+    {
+        expect(formatBytes(0) == "0 B" &&
+                formatBytes(999) == "999 B" &&
+                formatBytes(1000) == "1.0 KB" &&
+                formatBytes(1500000) == "1.5 MB",
+            "Progress formats byte counts");
+
+        expect(formatDuration(0.0) == "00:00" &&
+                formatDuration(75.0) == "01:15" &&
+                formatDuration(3675.0) == "01:01:15" &&
+                formatDuration(-1.0) == "--:--",
+            "Progress formats durations and ETA");
+
+        std::ostringstream summaryStream;
+        ProgressReporter reporter(OutputMode::Plain, summaryStream);
+        reporter.addExpected(1000, 2);
+        reporter.addBytes(400);
+        reporter.addUnit();
+        reporter.addFailure();
+
+        const std::string summary = reporter.summaryLine(10.0);
+        expect(summary.find("400 B") != std::string::npos &&
+                summary.find("1 / 2") != std::string::npos &&
+                summary.find("1 failures") != std::string::npos,
+            "Progress summary reports bytes, units and failures");
+
+        std::ostringstream quiet;
+        ProgressReporter headless(OutputMode::Headless, quiet);
+        headless.logLine("should not appear");
+        headless.addBytes(10);
+        headless.stop();
+        expect(quiet.str().empty(),
+            "Headless progress never writes output");
+
+        std::ostringstream plain;
+        ProgressReporter plainReporter(OutputMode::Plain, plain);
+        plainReporter.logLine("visible");
+        expect(plain.str() == "visible\n",
+            "Plain progress forwards diagnostic lines");
     }
 
     // ------------------------------------------------------------
@@ -986,10 +1611,361 @@ namespace
     }
 }
 
+    std::vector<uint8_t> makeEncodingFile(
+        bool conflicting,
+        bool corruptPageHash,
+        bool alternateSameSize = false)
+    {
+        std::vector<uint8_t> file;
+        file.push_back('E');
+        file.push_back('N');
+        file.push_back(1);
+        file.push_back(16);
+        file.push_back(16);
+
+        const uint16_t pageKb = 1;
+        file.push_back(static_cast<uint8_t>((pageKb >> 8) & 0xFF));
+        file.push_back(static_cast<uint8_t>(pageKb & 0xFF));
+        file.push_back(static_cast<uint8_t>((pageKb >> 8) & 0xFF));
+        file.push_back(static_cast<uint8_t>(pageKb & 0xFF));
+        appendU32Be(file, 1);
+        appendU32Be(file, 1);
+        file.push_back(0);
+        appendU32Be(file, 1);
+        file.push_back('S');
+
+        std::vector<uint8_t> ckeyPage(1024, 0);
+        size_t offset = 0;
+        size_t entryLimit = 1;
+
+        if (conflicting)
+            entryLimit = 2;
+
+        if (alternateSameSize)
+            entryLimit = 2;
+
+        for (size_t entry = 0; entry < entryLimit; ++entry)
+        {
+            ckeyPage[offset++] = 1;
+
+            uint64_t decodedSize = 4096;
+
+            if (entry != 0 && conflicting)
+                decodedSize = 8192;
+
+            for (int shift = 32; shift >= 0; shift -= 8)
+                ckeyPage[offset++] = static_cast<uint8_t>(
+                    (decodedSize >> shift) & 0xFF);
+
+            for (size_t i = 0; i < 16; ++i)
+                ckeyPage[offset++] = 0x11;
+
+            uint8_t ekeyByte = 0x22;
+
+            if (entry != 0)
+                ekeyByte = 0x33;
+
+            for (size_t i = 0; i < 16; ++i)
+                ckeyPage[offset++] = ekeyByte;
+        }
+
+        const std::vector<uint8_t> ckeyPageHash = md5Bytes(ckeyPage);
+
+        for (size_t i = 0; i < 16; ++i)
+            file.push_back(0x11);
+
+        for (size_t i = 0; i < 16; ++i)
+        {
+            uint8_t hashByte = ckeyPageHash[i];
+
+            if (corruptPageHash && i == 0)
+                hashByte = static_cast<uint8_t>(ckeyPageHash[i] ^ 0xFF);
+
+            file.push_back(hashByte);
+        }
+
+        file.insert(file.end(), ckeyPage.begin(), ckeyPage.end());
+
+        std::vector<uint8_t> ekeyPage(1024, 0);
+        const std::vector<uint8_t> ekeyPageHash = md5Bytes(ekeyPage);
+
+        for (size_t i = 0; i < 16; ++i)
+            file.push_back(0x22);
+
+        file.insert(file.end(), ekeyPageHash.begin(), ekeyPageHash.end());
+        file.insert(file.end(), ekeyPage.begin(), ekeyPage.end());
+        file.push_back('T');
+
+        return file;
+    }
+
+    void testEncodingTableParsing()
+    {
+        const std::string ckey(32, '1');
+        const std::string ekey(32, '2');
+
+        EncodingTable table;
+        std::string error;
+        const bool parsed = table.parse(makeEncodingFile(false, false), error);
+
+        expect(parsed && table.valid() && table.entryCount() == 1,
+            "Encoding table parses a valid synthetic fixture");
+
+        EncodingEntry resolved;
+
+        expect(table.lookup(ckey, resolved) &&
+            resolved.ekey == ekey &&
+            resolved.decodedSize == 4096,
+            "Encoding table resolves CKey to EKey and decoded size");
+
+        expect(!table.lookup(std::string(32, 'f'), resolved),
+            "Encoding table reports a missing CKey");
+
+        EncodingTable corrupt;
+        expect(!corrupt.parse(makeEncodingFile(false, true), error),
+            "Encoding table rejects a corrupt CKey page hash");
+
+        EncodingTable conflicting;
+        expect(!conflicting.parse(makeEncodingFile(true, false), error),
+            "Encoding table rejects conflicting decoded sizes");
+
+        EncodingTable alternate;
+        const bool alternateParsed =
+            alternate.parse(makeEncodingFile(false, false, true), error);
+        EncodingEntry alternateEntry;
+
+        expect(alternateParsed &&
+            alternate.lookup(ckey, alternateEntry) &&
+            alternateEntry.ekeys.size() == 2,
+            "Encoding table retains alternate EKeys for one CKey");
+
+        std::vector<uint8_t> truncated = makeEncodingFile(false, false);
+        truncated.resize(truncated.size() - 1);
+
+        EncodingTable shortTable;
+        expect(!shortTable.parse(truncated, error),
+            "Encoding table rejects truncated payload");
+    }
+
+    // ------------------------------------------------------------
+    // 18: local CASC storage writer.
+    // ------------------------------------------------------------
+
+    uint32_t readU32Le(const std::vector<uint8_t>& data, size_t offset)
+    {
+        return static_cast<uint32_t>(data[offset]) |
+            (static_cast<uint32_t>(data[offset + 1]) << 8) |
+            (static_cast<uint32_t>(data[offset + 2]) << 16) |
+            (static_cast<uint32_t>(data[offset + 3]) << 24);
+    }
+
+    CascIndexEntry makeIndexEntry(
+        uint8_t first,
+        uint32_t archiveIndex,
+        uint32_t archiveOffset,
+        uint32_t encodedSize)
+    {
+        CascIndexEntry entry;
+
+        for (size_t i = 0; i < kCascIndexKeyLength; ++i)
+        {
+            entry.key[i] = static_cast<uint8_t>(
+                (first + i * 7) & 0xFF);
+        }
+
+        entry.archiveIndex = archiveIndex;
+        entry.archiveOffset = archiveOffset;
+        entry.encodedSize = encodedSize;
+        return entry;
+    }
+
+    void testCascStorageWriter()
+    {
+        std::string error;
+        std::vector<CascIndexEntry> entriesOut;
+
+        const std::vector<uint8_t> emptyBucket = buildCascIndexFile(
+            0x03, std::vector<CascIndexEntry>());
+
+        expect(emptyBucket.size() == kCascEmptyBucketSize,
+            "Empty bucket uses the 0x7820 paged-zero form");
+
+        bool zeroBody = true;
+
+        for (size_t i = kCascHeaderAreaLength;
+             i < emptyBucket.size(); ++i)
+        {
+            if (emptyBucket[i] != 0)
+                zeroBody = false;
+        }
+
+        expect(zeroBody,
+            "Empty bucket body is zero-filled after the header area");
+
+        expect(
+            parseCascIndexFile(emptyBucket, 0x03, entriesOut, error) &&
+                entriesOut.empty(),
+            "Empty bucket parses back with no entries");
+
+        expect(!parseCascIndexFile(emptyBucket, 0x04, entriesOut, error),
+            "Empty bucket rejects a mismatched bucket name");
+
+        std::vector<CascIndexEntry> single;
+        single.push_back(makeIndexEntry(0x5a, 3, 0x1234, 0x200));
+
+        const std::vector<uint8_t> singleFile =
+            buildCascIndexFile(0x05, single);
+
+        expect(singleFile.size() == 58,
+            "Single-entry bucket is 32 header bytes + 8 guard + 18 entry");
+
+        expect(readU32Le(singleFile, 0) == 16,
+            "Header guard declares a 16-byte header block");
+
+        expect(singleFile[40 + 9] == 0x00 && singleFile[40 + 10] == 0xC0 &&
+                singleFile[40 + 11] == 0x00 && singleFile[40 + 12] == 0x12 &&
+                singleFile[40 + 13] == 0x34,
+            "Storage offset is 5-byte big-endian ((archive << 30) | offset)");
+
+        expect(singleFile[40 + 14] == 0x00 && singleFile[40 + 15] == 0x02 &&
+                singleFile[40 + 16] == 0x00 && singleFile[40 + 17] == 0x00,
+            "Encoded size is 4-byte little-endian");
+
+        const bool singleParsed = parseCascIndexFile(
+            singleFile, 0x05, entriesOut, error);
+
+        expect(singleParsed && entriesOut.size() == 1 &&
+                std::memcmp(entriesOut[0].key, single[0].key,
+                    kCascIndexKeyLength) == 0 &&
+                entriesOut[0].archiveIndex == 3 &&
+                entriesOut[0].archiveOffset == 0x1234 &&
+                entriesOut[0].encodedSize == 0x200,
+            "Single-entry bucket parses back exactly");
+
+        CascStorageRecord record;
+        record.entry = makeIndexEntry(0x10, 0, 100, 200);
+        record.archiveHash = "00";
+        record.sourcePath = "archive";
+
+        std::vector<CascStorageRecord> records;
+        records.push_back(record);
+        records.push_back(record);
+
+        std::vector<CascIndexEntry> plan;
+        size_t duplicates = 0;
+        error.clear();
+
+        expect(
+            planCascStorageRecords(records, plan, duplicates, error) &&
+                plan.size() == 1 && duplicates == 1,
+            "Exact duplicate records collapse to one index entry");
+
+        std::vector<CascStorageRecord> collision;
+        CascStorageRecord colliderA;
+        colliderA.entry = makeIndexEntry(0x20, 0, 100, 200);
+        CascStorageRecord colliderB;
+        colliderB.entry = makeIndexEntry(0x20, 0, 900, 200);
+        collision.push_back(colliderA);
+        collision.push_back(colliderB);
+        error.clear();
+
+        expect(
+            !planCascStorageRecords(
+                collision, plan, duplicates, error) &&
+                error.find("collision") != std::string::npos,
+            "EKey-prefix collision rejects the whole index build");
+
+        std::vector<CascStorageRecord> conflict;
+        CascStorageRecord conflictA;
+        conflictA.entry = makeIndexEntry(0x30, 0, 100, 200);
+        CascStorageRecord conflictB;
+        conflictB.entry = makeIndexEntry(0x30, 0, 100, 201);
+        conflict.push_back(conflictA);
+        conflict.push_back(conflictB);
+        error.clear();
+
+        expect(
+            !planCascStorageRecords(
+                conflict, plan, duplicates, error),
+            "Conflicting duplicate metadata is rejected");
+
+        std::vector<CascStorageRecord> ordering;
+        CascStorageRecord late;
+        late.entry = makeIndexEntry(0x41, 2, 10, 5);
+        CascStorageRecord early;
+        early.entry = makeIndexEntry(0x51, 1, 500, 5);
+        ordering.push_back(late);
+        ordering.push_back(early);
+        error.clear();
+
+        expect(
+            planCascStorageRecords(
+                ordering, plan, duplicates, error) &&
+                plan.size() == 2 && plan[0].archiveIndex == 1 &&
+                plan[1].archiveIndex == 2,
+            "Plan ordering is deterministic by archive and offset");
+    }
+
+    // Optional golden check: rebuild the real fixture's index files and
+    // require byte identity. Skipped unless BFA_CASC_FIXTURE_BASELINE
+    // points at a known-good storage.
+    void testCascStorageFixtureGolden()
+    {
+        const char* root = std::getenv("BFA_CASC_FIXTURE_BASELINE");
+
+        if (root == nullptr || root[0] == '\0')
+        {
+            std::cout << "[SKIP] Golden index check "
+                         "(BFA_CASC_FIXTURE_BASELINE is not set)\n";
+            return;
+        }
+
+        size_t compared = 0;
+        size_t failed = 0;
+
+        for (size_t bucket = 0; bucket < kCascBucketCount; ++bucket)
+        {
+            const std::string path = joinPath(
+                joinPath(root, "Data/data"),
+                cascIndexFileName(
+                    static_cast<uint8_t>(bucket), kCascIndexVersion));
+            std::vector<uint8_t> original;
+            std::string error;
+
+            if (!readFileWhole(path, original, error))
+            {
+                ++failed;
+                continue;
+            }
+
+            std::vector<CascIndexEntry> entries;
+
+            if (!parseCascIndexFile(
+                    original, static_cast<uint8_t>(bucket), entries,
+                    error))
+            {
+                ++failed;
+                continue;
+            }
+
+            if (buildCascIndexFile(
+                    static_cast<uint8_t>(bucket), entries) != original)
+            {
+                ++failed;
+                continue;
+            }
+
+            ++compared;
+        }
+
+        expect(
+            failed == 0 && compared == kCascBucketCount,
+            "Rebuilt indexes are byte-identical to the real fixture");
+    }
+
 int main()
 {
     std::cout << "========== BFA CDN DOWNLOADER UNIT TESTS ==========\n";
-
     testDiscoveryFindsPlantedEndpoints();
     testDiscoveryMissingEndpoints();
     testDiscoveryMalformedInput();
@@ -1002,10 +1978,19 @@ int main()
     testCdnConfigRelationshipValidation();
     testBlteVerification();
     testArchiveIndexParsing();
+    testEncodingTableParsing();
+    testArchivePlanningAndRoutes();
     testMd5Utilities();
     testManifestRendering();
     testCliParsing();
     testFileBackend();
+    testCascStorageWriter();
+    testCascStorageFixtureGolden();
+    testProgressReporter();
+    testSyntheticRecordHeader();
+    testRateEstimator();
+    testOutputContract();
+    testSyntheticManifest();
 
     std::cout << "\nPassed: " << passedCount
               << "\nFailed: " << failedCount << '\n';

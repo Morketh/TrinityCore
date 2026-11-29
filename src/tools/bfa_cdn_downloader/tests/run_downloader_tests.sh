@@ -35,14 +35,20 @@ CXXFLAGS=(-std=c++11 -Wall -Wextra -Wpedantic -Werror)
 
 SOURCES=(
     "$SOURCE_DIR/cdn_types.cpp"
+    "$SOURCE_DIR/archive_acquisition.cpp"
+    "$SOURCE_DIR/casc_storage.cpp"
     "$SOURCE_DIR/cli.cpp"
+    "$SOURCE_DIR/encoding_table.cpp"
     "$SOURCE_DIR/blte.cpp"
     "$SOURCE_DIR/casc_index.cpp"
     "$SOURCE_DIR/download_session.cpp"
     "$SOURCE_DIR/exe_discovery.cpp"
     "$SOURCE_DIR/file_backend.cpp"
     "$SOURCE_DIR/http_client.cpp"
+    "$SOURCE_DIR/install_layout.cpp"
     "$SOURCE_DIR/ngdp_parse.cpp"
+    "$SOURCE_DIR/ngdp_routes.cpp"
+    "$SOURCE_DIR/progress.cpp"
 )
 
 echo "========== CDN DOWNLOADER TEST BUILD =========="
@@ -50,14 +56,26 @@ echo "========== CDN DOWNLOADER TEST BUILD =========="
 "$CXX" "${CXXFLAGS[@]}" -I "$SOURCE_DIR" \
     "${SOURCES[@]}" \
     "$SOURCE_DIR/tests/unit_tests.cpp" \
-    -lssl -lcrypto -lpthread \
+    -lssl -lcrypto -lz -lpthread \
     -o "$BUILD_DIR/unit_tests"
 
 "$CXX" "${CXXFLAGS[@]}" -I "$SOURCE_DIR" \
     "${SOURCES[@]}" \
     "$SOURCE_DIR/tests/integration_tests.cpp" \
-    -lssl -lcrypto -lpthread \
+    -lssl -lcrypto -lz -lpthread \
     -o "$BUILD_DIR/integration_tests"
+
+"$CXX" "${CXXFLAGS[@]}" -I "$SOURCE_DIR" \
+    "${SOURCES[@]}" \
+    "$SOURCE_DIR/main.cpp" \
+    -lssl -lcrypto -lz -lpthread \
+    -o "$BUILD_DIR/downloader"
+
+"$CXX" "${CXXFLAGS[@]}" -I "$SOURCE_DIR" \
+    "${SOURCES[@]}" \
+    "$SOURCE_DIR/tests/casc_storage_driver.cpp" \
+    -lssl -lcrypto -lz -lpthread \
+    -o "$BUILD_DIR/casc_storage_driver"
 
 echo
 echo "========== UNIT TESTS =========="
@@ -84,3 +102,33 @@ echo "Fixture server ready on 127.0.0.1:$PORT"
 echo
 echo "========== INTEGRATION TESTS =========="
 "$BUILD_DIR/integration_tests" "$PORT" "$FIXTURE_DIR" "$WORK_DIR"
+
+echo
+echo "========== NEGATIVE METADATA 404 TEST ==========="
+python3 "$SOURCE_DIR/tests/negative_metadata_404_test.py" "$BUILD_DIR/downloader"
+
+echo
+echo "========== ARCHIVE RETRY TESTS =========="
+python3 "$SOURCE_DIR/tests/archive_retry_test.py" "$BUILD_DIR/downloader"
+
+echo
+echo "========== CASC STORAGE WRITER TEST =========="
+python3 "$SOURCE_DIR/tests/casc_storage_test.py" \
+    "$BUILD_DIR/casc_storage_driver"
+
+echo
+echo "========== SYNTHETIC LOOSE-OBJECT RECORD TESTS =========="
+if [ -n "${BFA_CASC_PROBE:-}" ] && [ -n "${BFA_CASC_FIXTURE_BASELINE:-}" ]; then
+    python3 "$SOURCE_DIR/tests/casc_synthetic_test.py" \
+        "$BUILD_DIR/casc_storage_driver" "$BFA_CASC_PROBE" \
+        "$BFA_CASC_FIXTURE_BASELINE" || exit 1
+    python3 "$SOURCE_DIR/tests/casc_orphan_ekey_test.py" \
+        "$BUILD_DIR/casc_storage_driver" "$BFA_CASC_PROBE" || exit 1
+else
+    echo "[SKIP] synthetic and orphan tests (set BFA_CASC_PROBE and BFA_CASC_FIXTURE_BASELINE)"
+fi
+
+echo
+echo "========== RECONSTRUCTED ARCHIVE-RECORD TESTS =========="
+python3 "$SOURCE_DIR/tests/casc_reconstruct_test.py" \
+    "$BUILD_DIR/casc_storage_driver" || exit 1

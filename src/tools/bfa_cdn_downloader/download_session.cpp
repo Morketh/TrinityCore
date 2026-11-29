@@ -1,12 +1,15 @@
 #include "download_session.hpp"
 
+#include "archive_acquisition.hpp"
 #include "blte.hpp"
 #include "casc_index.hpp"
+#include "encoding_table.hpp"
 #include "exe_discovery.hpp"
 #include "file_backend.hpp"
 #include "hash_utils.hpp"
 #include "http_client.hpp"
 #include "ngdp_parse.hpp"
+#include "ngdp_routes.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -90,6 +93,10 @@ namespace bfa_cdn_downloader
             return true;
         }
 
+        // Set once per session by runDownloadSession(). File downloads
+        // are sequential; the archive workers only touch atomics.
+        ProgressReporter* g_progress = nullptr;
+
         struct FileSinkContext
         {
             std::ofstream* stream;
@@ -124,6 +131,10 @@ namespace bfa_cdn_downloader
                 return false;
 
             fileContext->written += length;
+
+            if (g_progress != nullptr)
+                g_progress->addBytes(length);
+
             return true;
         }
 
@@ -143,10 +154,14 @@ namespace bfa_cdn_downloader
         {
             std::string url;
             std::string error;
+            std::string contentRange;
+            std::string verification;
             long status;
+            unsigned long long bytesReceived;
 
             DownloadAttempt()
-                : status(0)
+                : status(0),
+                  bytesReceived(0)
             {
             }
         };
@@ -171,6 +186,15 @@ namespace bfa_cdn_downloader
             std::vector<DownloadAttempt>& attempts,
             bool& allAttemptsNotFoundOut)
         {
+            if (g_progress != nullptr)
+            {
+                g_progress->addExpected(
+                    expectedSize > 0
+                        ? static_cast<uint64_t>(expectedSize)
+                        : 0,
+                    1);
+            }
+
             entryOut = ManifestFileEntry();
             allAttemptsNotFoundOut = false;
             entryOut.logicalName = logicalName;
@@ -242,6 +266,8 @@ namespace bfa_cdn_downloader
                 tempStream.close();
 
                 attempt.status = httpResult.status;
+                attempt.bytesReceived = sinkContext.written;
+                attempt.contentRange = httpResult.contentRange;
 
                 if (!ok)
                 {
@@ -249,6 +275,10 @@ namespace bfa_cdn_downloader
                         attempt.error = "transfer failed";
                     else
                         attempt.error = httpError;
+                    attempt.verification = "http-error";
+
+                    if (g_progress != nullptr)
+                        g_progress->dropBytes(sinkContext.written);
 
                     attempts.push_back(attempt);
                     removeFileIfExists(tempPath, error);
@@ -274,6 +304,11 @@ namespace bfa_cdn_downloader
                         << sinkContext.written << " bytes, expected "
                         << expectedSize;
                     attempt.error = sizeText.str();
+                    attempt.verification = "rejected";
+
+                    if (g_progress != nullptr)
+                        g_progress->dropBytes(sinkContext.written);
+
                     attempts.push_back(attempt);
                     removeFileIfExists(tempPath, error);
 
@@ -295,6 +330,11 @@ namespace bfa_cdn_downloader
                     attempt.error =
                         "empty body rejected (NGDP objects are "
                         "never zero-length)";
+                    attempt.verification = "rejected";
+
+                    if (g_progress != nullptr)
+                        g_progress->dropBytes(sinkContext.written);
+
                     attempts.push_back(attempt);
                     removeFileIfExists(tempPath, error);
 
@@ -309,11 +349,41 @@ namespace bfa_cdn_downloader
 
                 transferred = true;
                 usedUrl = urls[i];
+
+                if (g_progress != nullptr)
+                {
+                    // Files without a published size (notably ROOT)
+                    // contribute their real size once known.
+                    if (expectedSize <= 0)
+                    {
+                        g_progress->addExpected(
+                            static_cast<uint64_t>(sinkContext.written), 0);
+                    }
+
+                    g_progress->addUnit();
+                }
                 entryOut.actualSize =
                     static_cast<long long>(sinkContext.written);
+                attempt.verification = "transferred";
+                attempts.push_back(attempt);
             }
 
-            entryOut.cdnUrl = usedUrl;
+            if (transferred)
+                entryOut.cdnUrl = usedUrl;
+
+            entryOut.attempts.clear();
+
+            for (size_t i = 0; i < attempts.size(); ++i)
+            {
+                ManifestAttempt attempt;
+                attempt.url = attempts[i].url;
+                attempt.status = attempts[i].status;
+                attempt.error = attempts[i].error;
+                attempt.bytesReceived = attempts[i].bytesReceived;
+                attempt.contentRange = attempts[i].contentRange;
+                attempt.verification = attempts[i].verification;
+                entryOut.attempts.push_back(attempt);
+            }
 
             if (!transferred)
             {
@@ -456,7 +526,18 @@ namespace bfa_cdn_downloader
                 return false;
             }
 
-            entryOut.status = FileStatus::Downloaded;
+                        for (size_t i = 0; i < entryOut.attempts.size(); ++i)
+            {
+                if (entryOut.attempts[i].status >= 200 &&
+                    entryOut.attempts[i].status <= 299 &&
+                    entryOut.attempts[i].error.empty())
+                {
+                    entryOut.attempts[i].verification =
+                        verificationLevelName(entryOut.verification);
+                }
+            }
+
+entryOut.status = FileStatus::Downloaded;
             return true;
         }
 
@@ -544,6 +625,290 @@ namespace bfa_cdn_downloader
             return true;
         }
 
+        void markSuccessfulAttempts(
+            ManifestFileEntry& entry,
+            const char* verification)
+        {
+            for (size_t i = 0; i < entry.attempts.size(); ++i)
+            {
+                if (entry.attempts[i].status >= 200 &&
+                    entry.attempts[i].status <= 299 &&
+                    entry.attempts[i].error.empty())
+                {
+                    entry.attempts[i].verification = verification;
+                }
+            }
+        }
+
+        bool decodeAndVerifyCkey(
+            const std::string& path,
+            const std::string& expectedCKey,
+            long long expectedDecodedSize,
+            std::vector<uint8_t>& decodedOut,
+            std::string& errorOut)
+        {
+            if (!decodeBlteFile(
+                    path, expectedDecodedSize, decodedOut, errorOut))
+                return false;
+
+            std::string digest;
+
+            if (!computeMd5Hex(decodedOut, digest))
+            {
+                errorOut = "decoded MD5 computation failed";
+                return false;
+            }
+
+            if (digest != expectedCKey)
+            {
+                errorOut = "decoded content MD5 does not match CKey";
+                return false;
+            }
+
+            if (expectedDecodedSize >= 0 &&
+                decodedOut.size() !=
+                    static_cast<size_t>(expectedDecodedSize))
+            {
+                errorOut = "decoded content size does not match table";
+                return false;
+            }
+
+            return true;
+        }
+
+        bool acquireEncodingTable(
+            const std::vector<std::string>& hostBases,
+            const BuildConfigInfo& buildConfig,
+            const CliOptions& options,
+            const HttpRequestOptions& httpOptions,
+            std::ostream& log,
+            EncodingTable& tableOut,
+            ManifestFileEntry& entryOut,
+            std::vector<DownloadAttempt>& attemptsOut,
+            std::string& errorOut)
+        {
+            if (buildConfig.encodingKeys.size() < 2 ||
+                buildConfig.encodingKeys[1].empty())
+            {
+                errorOut = "build config has no encoded encoding EKey";
+                return false;
+            }
+
+            const std::string ckey = buildConfig.encodingKeys[0];
+            const std::string ekey = buildConfig.encodingKeys[1];
+            long long encodedSize = -1;
+            long long decodedSize = -1;
+
+            if (buildConfig.encodingKeySizes.size() > 1)
+                encodedSize = static_cast<long long>(
+                    buildConfig.encodingKeySizes[1]);
+
+            if (!buildConfig.encodingKeySizes.empty())
+                decodedSize = static_cast<long long>(
+                    buildConfig.encodingKeySizes[0]);
+
+            std::vector<std::string> urls;
+
+            for (size_t i = 0; i < hostBases.size(); ++i)
+                urls.push_back(metadataObjectUrl(hostBases[i], ekey));
+
+            const std::string relativeEncoded =
+                "cdn/data/" + hexPairPath(ekey);
+            const std::string encodedPath = joinPath(
+                workspaceRoot(options), relativeEncoded);
+            const std::string relativeDecoded =
+                "cdn/config/" + hexPairPath(ckey);
+            const std::string decodedPath = joinPath(
+                workspaceRoot(options), relativeDecoded);
+
+            bool purged = false;
+            std::string detail;
+
+            if (pathExists(encodedPath) &&
+                validateExistingFile(
+                    encodedPath, std::string(), encodedSize,
+                    ContentExpectation::StructuralIndex, entryOut, detail))
+            {
+                entryOut.logicalName = "encoding";
+                entryOut.ckey = ckey;
+                entryOut.ekey = ekey;
+                entryOut.relativeOutputPath = relativeDecoded;
+                entryOut.expectedEncodedSize = encodedSize;
+                entryOut.expectedDecodedSize = decodedSize;
+                entryOut.expectedChecksum = ckey;
+                entryOut.actualChecksum = ckey;
+                entryOut.status = FileStatus::SkippedExisting;
+
+                if (!urls.empty())
+                    entryOut.cdnUrl = urls[0];
+            }
+            else if (!downloadVerifiedFile(
+                         urls, encodedPath, relativeEncoded, "encoding",
+                         std::string(), encodedSize,
+                         ContentExpectation::StructuralIndex,
+                         std::vector<uint64_t>(), httpOptions,
+                         options.verbose, log, entryOut, attemptsOut,
+                         purged))
+            {
+                entryOut.required = true;
+                errorOut = "encoding encoded-object download failed";
+                return false;
+            }
+
+            std::vector<uint8_t> decoded;
+
+            if (!decodeAndVerifyCkey(
+                    encodedPath, ckey, decodedSize, decoded, errorOut))
+            {
+                entryOut.status = FileStatus::Failed;
+                entryOut.required = true;
+                entryOut.detail = errorOut;
+                return false;
+            }
+
+            std::string directoryError;
+
+            if (!makeParentDirectories(
+                    decodedPath, directoryError))
+            {
+                entryOut.status = FileStatus::Failed;
+                entryOut.required = true;
+                errorOut = "could not create decoded directory: " +
+                    directoryError;
+                entryOut.detail = errorOut;
+                return false;
+            }
+
+            if (!writeFileWhole(decodedPath, decoded, errorOut))
+            {
+                entryOut.status = FileStatus::Failed;
+                entryOut.required = true;
+                return false;
+            }
+
+            entryOut.logicalName = "encoding";
+            entryOut.ckey = ckey;
+            entryOut.ekey = ekey;
+            entryOut.relativeOutputPath = relativeDecoded;
+            entryOut.expectedEncodedSize = encodedSize;
+            entryOut.expectedDecodedSize = decodedSize;
+            entryOut.expectedChecksum = ckey;
+            entryOut.actualChecksum = ckey;
+            entryOut.actualSize = static_cast<long long>(decoded.size());
+            entryOut.verification = VerificationLevel::BlteFrames;
+            markSuccessfulAttempts(entryOut, "blte-frames");
+            entryOut.status = FileStatus::Downloaded;
+            entryOut.required = true;
+
+            if (!tableOut.parse(decoded, errorOut))
+            {
+                entryOut.status = FileStatus::Failed;
+                errorOut = "encoding table parse failed: " + errorOut;
+                entryOut.detail = errorOut;
+                return false;
+            }
+
+            return true;
+        }
+
+        bool acquireMetadataObject(
+            const std::vector<std::string>& hostBases,
+            const std::string& ckey,
+            const std::string& ekey,
+            long long expectedDecodedSize,
+            long long expectedEncodedSize,
+            const CliOptions& options,
+            const HttpRequestOptions& httpOptions,
+            std::ostream& log,
+            ManifestFileEntry& entryOut,
+            std::vector<DownloadAttempt>& attempts,
+            std::string& errorOut)
+        {
+            const std::string encodedRelative =
+                "cdn/data/" + hexPairPath(ekey);
+            const std::string encodedPath = joinPath(
+                workspaceRoot(options), encodedRelative);
+            const std::string relativePath =
+                "cdn/config/" + hexPairPath(ckey);
+            const std::string destination = joinPath(
+                workspaceRoot(options), relativePath);
+
+            std::vector<std::string> urls;
+
+            for (size_t i = 0; i < hostBases.size(); ++i)
+                urls.push_back(metadataObjectUrl(hostBases[i], ekey));
+
+            bool purged = false;
+
+            if (!downloadVerifiedFile(
+                    urls, encodedPath, encodedRelative, ckey,
+                    std::string(), expectedEncodedSize,
+                    ContentExpectation::StructuralIndex,
+                    std::vector<uint64_t>(), httpOptions,
+                    options.verbose, log, entryOut, attempts, purged))
+            {
+                entryOut.ckey = ckey;
+                entryOut.ekey = ekey;
+                entryOut.required = true;
+                errorOut = entryOut.detail;
+                return false;
+            }
+
+            std::vector<uint8_t> decoded;
+
+            if (!decodeAndVerifyCkey(
+                    encodedPath, ckey, expectedDecodedSize,
+                    decoded, errorOut))
+            {
+                entryOut.ckey = ckey;
+                entryOut.ekey = ekey;
+                entryOut.required = true;
+                entryOut.status = FileStatus::Failed;
+                entryOut.detail = errorOut;
+                removeFileIfExists(encodedPath, errorOut);
+                return false;
+            }
+
+            std::string directoryError;
+
+            if (!makeParentDirectories(destination, directoryError))
+            {
+                entryOut.ckey = ckey;
+                entryOut.ekey = ekey;
+                entryOut.required = true;
+                entryOut.status = FileStatus::Failed;
+                errorOut = directoryError;
+                entryOut.detail = errorOut;
+                return false;
+            }
+
+            if (!writeFileWhole(destination, decoded, errorOut))
+            {
+                entryOut.ckey = ckey;
+                entryOut.ekey = ekey;
+                entryOut.required = true;
+                entryOut.status = FileStatus::Failed;
+                entryOut.detail = errorOut;
+                return false;
+            }
+
+            entryOut.logicalName = ckey;
+            entryOut.ckey = ckey;
+            entryOut.ekey = ekey;
+            entryOut.relativeOutputPath = relativePath;
+            entryOut.expectedSize = expectedDecodedSize;
+            entryOut.expectedEncodedSize = expectedEncodedSize;
+            entryOut.expectedDecodedSize = expectedDecodedSize;
+            entryOut.expectedChecksum = ckey;
+            entryOut.actualChecksum = ckey;
+            entryOut.actualSize = static_cast<long long>(decoded.size());
+            entryOut.verification = VerificationLevel::BlteFrames;
+            entryOut.status = FileStatus::Downloaded;
+            entryOut.required = true;
+            markSuccessfulAttempts(entryOut, "blte-frames");
+            return true;
+        }
+
         std::string timestampNow()
         {
             const std::time_t now = std::time(nullptr);
@@ -584,6 +949,8 @@ namespace bfa_cdn_downloader
 
         json << ",\n";
         json << "  \"exit_code\": " << result.exitCode << ",\n";
+        json << "  \"completion\": \""
+            << jsonEscape(result.completion) << "\",\n";
         json << "  \"source_executable\": {\n";
         json << "    \"sha256\": \""
             << jsonEscape(result.exeSha256) << "\",\n";
@@ -678,12 +1045,20 @@ namespace bfa_cdn_downloader
             json << "    {\n";
             json << "      \"logical_name\": \""
                 << jsonEscape(file.logicalName) << "\",\n";
+            json << "      \"ckey\": \""
+                << jsonEscape(file.ckey) << "\",\n";
+            json << "      \"ekey\": \""
+                << jsonEscape(file.ekey) << "\",\n";
             json << "      \"cdn_url\": \""
                 << jsonEscape(file.cdnUrl) << "\",\n";
             json << "      \"relative_output_path\": \""
                 << jsonEscape(file.relativeOutputPath) << "\",\n";
             json << "      \"expected_size\": "
                 << file.expectedSize << ",\n";
+            json << "      \"expected_encoded_size\": "
+                << file.expectedEncodedSize << ",\n";
+            json << "      \"expected_decoded_size\": "
+                << file.expectedDecodedSize << ",\n";
             json << "      \"actual_size\": "
                 << file.actualSize << ",\n";
             json << "      \"expected_checksum\": \""
@@ -695,6 +1070,44 @@ namespace bfa_cdn_downloader
                 << "\",\n";
             json << "      \"status\": \""
                 << fileStatusName(file.status) << "\",\n";
+            json << "      \"required\": ";
+            if (file.required)
+                json << "true,\n";
+            else
+                json << "false,\n";
+            json << "      \"attempts\": [";
+
+            for (size_t a = 0; a < file.attempts.size(); ++a)
+            {
+                if (a > 0)
+                    json << ", ";
+
+                json << "{\"url\": \""
+                    << jsonEscape(file.attempts[a].url)
+                    << "\", \"http_status\": "
+                    << file.attempts[a].status
+                    << ", \"content_range\": \""
+                    << jsonEscape(file.attempts[a].contentRange)
+                    << "\", \"error\": \""
+                    << jsonEscape(file.attempts[a].error)
+                    << "\", \"bytes_received\": "
+                    << file.attempts[a].bytesReceived
+                    << ", \"bytes_requested\": "
+                    << file.attempts[a].bytesRequested
+                    << ", \"fragment_key\": \""
+                    << jsonEscape(file.attempts[a].fragmentKey)
+                    << "\", \"archive_offset\": "
+                    << file.attempts[a].archiveOffset
+                    << ", \"fragment_size\": "
+                    << file.attempts[a].fragmentSize
+                    << ", \"source_index\": \""
+                    << jsonEscape(file.attempts[a].sourceIndex)
+                    << "\", \"verification_result\": \""
+                    << jsonEscape(file.attempts[a].verification)
+                    << "\"}";
+            }
+
+            json << "],\n";
 
             if (file.purgedFromCdn)
                 json << "      \"purged_from_cdn\": true,\n";
@@ -740,8 +1153,14 @@ namespace bfa_cdn_downloader
     bool runDownloadSession(
         const CliOptions& options,
         SessionResult& result,
-        std::ostream& log)
+        std::ostream& log,
+        ProgressReporter* progress)
     {
+        g_progress = progress;
+
+        if (progress != nullptr)
+            progress->setPhase("discovery");
+
         result = SessionResult();
 
         std::string error;
@@ -802,7 +1221,7 @@ namespace bfa_cdn_downloader
         // Free the executable bytes; they are no longer needed.
         std::vector<uint8_t>().swap(exeBytes);
 
-        if (!makeDirectoriesRecursive(options.outputDirectory, error))
+        if (!makeDirectoriesRecursive(workspaceRoot(options), error))
         {
             log << "Output directory: FAILED (" << error << ")\n";
             return false;
@@ -924,9 +1343,9 @@ namespace bfa_cdn_downloader
                 cdnsContent.begin(), cdnsContent.end());
 
             const std::string versionsPath = joinPath(
-                options.outputDirectory, "cdn/versions.tsv");
+                workspaceRoot(options), "cdn/versions.tsv");
             const std::string cdnsPath = joinPath(
-                options.outputDirectory, "cdn/cdns.tsv");
+                workspaceRoot(options), "cdn/cdns.tsv");
 
             makeParentDirectories(versionsPath, error);
             makeParentDirectories(cdnsPath, error);
@@ -991,7 +1410,7 @@ namespace bfa_cdn_downloader
         const std::string buildConfigRel =
             "cdn/config/" + hexPairPath(result.buildConfigHash);
         const std::string buildConfigPath = joinPath(
-            options.outputDirectory, buildConfigRel);
+            workspaceRoot(options), buildConfigRel);
 
         std::string existingDetail;
         ManifestFileEntry existingEntry;
@@ -1059,7 +1478,7 @@ namespace bfa_cdn_downloader
         const std::string cdnConfigRel =
             "cdn/config/" + hexPairPath(result.cdnConfigHash);
         const std::string cdnConfigPath = joinPath(
-            options.outputDirectory, cdnConfigRel);
+            workspaceRoot(options), cdnConfigRel);
 
         std::string cdnConfigContent;
         bool haveCdnConfigContent = false;
@@ -1184,49 +1603,174 @@ namespace bfa_cdn_downloader
         }
 
         // ---------------------------------------------------------
+        // Step 3b: resolve and validate the encoding table before
+        // planning CKey-based metadata. A build config that declares
+        // an encoded encoding hash opts into the EKey acquisition
+        // path; legacy fixture configs with a single encoding hash
+        // retain the historical behavior.
+        // ---------------------------------------------------------
+        const bool useEkey =
+            !options.dryRun &&
+            result.buildConfig.valid &&
+            result.buildConfig.encodingKeys.size() >= 2 &&
+            !result.buildConfig.encodingKeys[0].empty() &&
+            !result.buildConfig.encodingKeys[1].empty();
+
+        EncodingTable encodingTable;
+        bool encodingAcquired = false;
+
+        if (useEkey)
+        {
+            ManifestFileEntry encodingEntry;
+            std::vector<DownloadAttempt> encodingAttempts;
+            std::string encodingError;
+
+            encodingAcquired = acquireEncodingTable(
+                hostBases, result.buildConfig, options, httpOptions,
+                log, encodingTable, encodingEntry,
+                encodingAttempts, encodingError);
+
+            encodingEntry.required = true;
+            encodingEntry.logicalName = "encoding";
+            encodingEntry.ckey = result.buildConfig.encoding;
+            encodingEntry.ekey = result.buildConfig.encodingKeys[1];
+            result.files.push_back(encodingEntry);
+
+            if (encodingAcquired)
+            {
+                result.summary.metadataFilesCompleted = 1;
+                log << "Encoding table: RESOLVED ("
+                    << encodingTable.entryCount()
+                    << " CKey mappings)\n";
+            }
+            else
+            {
+                result.requiredFailure = true;
+                result.warnings.push_back(
+                    "encoding table acquisition failed: " +
+                    encodingError);
+                log << "Encoding table: FAILED ("
+                    << encodingError << ")\n";
+            }
+        }
+
+        // ---------------------------------------------------------
         // Step 4: plan metadata files and estimate scope.
         // ---------------------------------------------------------
         struct MetadataPlanEntry
         {
             std::string logicalName;
             std::string hash;
+            std::string ckey;
+            std::string ekey;
             long long expectedSize;
+            long long expectedEncodedSize;
+            std::vector<std::string> ekeys;
+            std::vector<long long> encodedSizes;
+            bool useEkey;
+
+            MetadataPlanEntry()
+                : expectedSize(-1),
+                  expectedEncodedSize(-1),
+                  useEkey(false)
+            {
+            }
         };
 
         std::vector<MetadataPlanEntry> metadataPlan;
+
+        const auto addEkeyCandidate =
+            [](MetadataPlanEntry& entry,
+               const std::string& ekey,
+               long long encodedSize)
+        {
+            if (ekey.empty())
+                return;
+
+            for (size_t i = 0; i < entry.ekeys.size(); ++i)
+            {
+                if (entry.ekeys[i] == ekey)
+                    return;
+            }
+
+            entry.ekeys.push_back(ekey);
+            entry.encodedSizes.push_back(encodedSize);
+
+            if (entry.ekey.empty())
+            {
+                entry.ekey = ekey;
+                entry.expectedEncodedSize = encodedSize;
+            }
+        };
 
         if (result.buildConfig.valid)
         {
             MetadataPlanEntry rootEntry;
             rootEntry.logicalName = "root";
             rootEntry.hash = result.buildConfig.root;
+            rootEntry.ckey = result.buildConfig.root;
+            rootEntry.useEkey = useEkey;
             rootEntry.expectedSize = -1;
 
-            unsigned long long rootSize = 0;
+            if (useEkey)
+            {
+                EncodingEntry resolved;
 
-            if (parseDecimalU64(
-                    result.buildConfig.rootSize, rootSize))
-                rootEntry.expectedSize =
-                    static_cast<long long>(rootSize);
+                if (encodingTable.lookup(rootEntry.ckey, resolved))
+                {
+                    rootEntry.expectedSize =
+                        static_cast<long long>(resolved.decodedSize);
+                    result.summary.metadataBytesExpected +=
+                        resolved.decodedSize;
+
+                    for (size_t v = 0; v < resolved.ekeys.size(); ++v)
+                    {
+                        addEkeyCandidate(
+                            rootEntry, resolved.ekeys[v], -1);
+                    }
+
+                    if (rootEntry.ekeys.empty())
+                        addEkeyCandidate(rootEntry, resolved.ekey, -1);
+                }
+                else
+                {
+                    result.warnings.push_back(
+                        "root CKey is absent from encoding table");
+                    result.requiredFailure = true;
+                }
+            }
+            else
+            {
+                unsigned long long rootSize = 0;
+
+                if (parseDecimalU64(
+                        result.buildConfig.rootSize, rootSize))
+                    rootEntry.expectedSize =
+                        static_cast<long long>(rootSize);
+            }
 
             metadataPlan.push_back(rootEntry);
 
-            MetadataPlanEntry encodingEntry;
-            encodingEntry.logicalName = "encoding";
-            encodingEntry.hash = result.buildConfig.encoding;
-            encodingEntry.expectedSize = -1;
-
-            unsigned long long encodingSize = 0;
-
-            if (parseDecimalU64(
-                    result.buildConfig.encodingSize, encodingSize))
+            if (!useEkey)
             {
-                encodingEntry.expectedSize =
-                    static_cast<long long>(encodingSize);
-                result.summary.metadataBytesExpected += encodingSize;
-            }
+                MetadataPlanEntry encodingEntry;
+                encodingEntry.logicalName = "encoding";
+                encodingEntry.hash = result.buildConfig.encoding;
+                encodingEntry.ckey = result.buildConfig.encoding;
+                encodingEntry.expectedSize = -1;
 
-            metadataPlan.push_back(encodingEntry);
+                unsigned long long encodingSize = 0;
+
+                if (parseDecimalU64(
+                        result.buildConfig.encodingSize, encodingSize))
+                {
+                    encodingEntry.expectedSize =
+                        static_cast<long long>(encodingSize);
+                    result.summary.metadataBytesExpected += encodingSize;
+                }
+
+                metadataPlan.push_back(encodingEntry);
+            }
 
             const char* pairNames[] =
                 {"install", "download", "size"};
@@ -1252,32 +1796,113 @@ namespace bfa_cdn_downloader
                 MetadataPlanEntry entry;
                 entry.logicalName = pairNames[p];
                 entry.hash = hashes[0];
+                entry.ckey = hashes[0];
+                entry.useEkey = useEkey;
                 entry.expectedSize = -1;
 
-                unsigned long long size = 0;
-
-                if (!sizes.empty() &&
-                    parseDecimalU64(sizes[0], size))
+                if (useEkey)
                 {
-                    entry.expectedSize =
-                        static_cast<long long>(size);
-                    result.summary.metadataBytesExpected += size;
+                    EncodingEntry resolved;
+                    const bool resolvedOk =
+                        encodingTable.lookup(entry.ckey, resolved);
+
+                    if (resolvedOk)
+                    {
+                        entry.expectedSize =
+                            static_cast<long long>(
+                                resolved.decodedSize);
+                    }
+                    else if (!sizes.empty())
+                    {
+                        unsigned long long declaredSize = 0;
+
+                        if (parseDecimalU64(sizes[0], declaredSize))
+                        {
+                            entry.expectedSize =
+                                static_cast<long long>(declaredSize);
+                        }
+                    }
+
+                    if (entry.expectedSize >= 0)
+                    {
+                        result.summary.metadataBytesExpected +=
+                            static_cast<uint64_t>(entry.expectedSize);
+                    }
+
+                    long long declaredEncodedSize = -1;
+
+                    // install-size/download-size are decoded/encoded
+                    // pairs. size-size is unrelated and is never used
+                    // as a transfer cap.
+                    if (p < 2 && sizes.size() > 1)
+                    {
+                        declaredEncodedSize =
+                            static_cast<long long>(
+                                strtoull(
+                                    sizes[1].c_str(), nullptr, 10));
+                    }
+
+                    if (hashes.size() > 1)
+                    {
+                        addEkeyCandidate(
+                            entry, hashes[1], declaredEncodedSize);
+                    }
+
+                    if (resolvedOk)
+                    {
+                        for (size_t v = 0;
+                            v < resolved.ekeys.size(); ++v)
+                        {
+                            addEkeyCandidate(
+                                entry, resolved.ekeys[v], -1);
+                        }
+
+                        if (entry.ekeys.empty())
+                        {
+                            addEkeyCandidate(
+                                entry, resolved.ekey, -1);
+                        }
+                    }
+
+                    if (entry.ekeys.empty() ||
+                        entry.expectedSize < 0)
+                    {
+                        result.warnings.push_back(
+                            std::string(pairNames[p]) +
+                            " has no usable metadata variant");
+                        result.requiredFailure = true;
+                    }
                 }
-
-                if (hashes.size() > 1)
+                else
                 {
-                    result.unresolved.push_back(
-                        std::string(pairNames[p]) +
-                        " manifest lists additional variants "
-                        "beyond the first; only the first is "
-                        "downloaded");
+                    unsigned long long size = 0;
+
+                    if (!sizes.empty() &&
+                        parseDecimalU64(sizes[0], size))
+                    {
+                        entry.expectedSize =
+                            static_cast<long long>(size);
+                        result.summary.metadataBytesExpected += size;
+                    }
+
+                    if (hashes.size() > 1)
+                    {
+                        result.unresolved.push_back(
+                            std::string(pairNames[p]) +
+                            " manifest lists additional variants "
+                            "beyond the first; only the first is "
+                            "downloaded");
+                    }
                 }
 
                 metadataPlan.push_back(entry);
             }
         }
 
-        result.summary.metadataFilesPlanned = metadataPlan.size();
+        if (useEkey)
+            result.summary.metadataFilesPlanned = 5;
+        else
+            result.summary.metadataFilesPlanned = metadataPlan.size();
         result.summary.archiveCountTotal =
             result.cdnConfig.archives.size();
 
@@ -1348,8 +1973,14 @@ namespace bfa_cdn_downloader
         // ---------------------------------------------------------
         // Step 5: report findings.
         // ---------------------------------------------------------
-        log << "Planned metadata files: "
-            << metadataPlan.size() << '\n';
+        log << "Planned metadata files: ";
+
+        if (useEkey)
+            log << 5;
+        else
+            log << metadataPlan.size();
+
+        log << static_cast<char>(10);
 
         for (size_t i = 0; i < metadataPlan.size(); ++i)
         {
@@ -1373,7 +2004,7 @@ namespace bfa_cdn_downloader
             << result.summary.archiveBytesEstimated << '\n';
         log << "Patch archives: " << plannedPatchArchives << " of "
             << result.cdnConfig.patchArchives.size() << " planned\n";
-        log << "Output directory: " << options.outputDirectory
+        log << "Acquisition workspace: " << workspaceRoot(options)
             << '\n';
 
         if (options.dryRun)
@@ -1411,10 +2042,127 @@ namespace bfa_cdn_downloader
         for (size_t i = 0; i < metadataPlan.size(); ++i)
         {
             const MetadataPlanEntry& plan = metadataPlan[i];
+
+            if (plan.useEkey)
+            {
+                if (plan.ekeys.empty())
+                {
+                    ManifestFileEntry missingEntry;
+                    missingEntry.logicalName = plan.logicalName;
+                    missingEntry.ckey = plan.ckey;
+                    missingEntry.expectedSize = plan.expectedSize;
+                    missingEntry.expectedDecodedSize = plan.expectedSize;
+                    missingEntry.expectedChecksum = plan.ckey;
+                    missingEntry.required = true;
+                    missingEntry.status = FileStatus::Failed;
+                    missingEntry.detail =
+                        "no EKey resolved for required CKey";
+                    result.files.push_back(missingEntry);
+                    result.requiredFailure = true;
+                    continue;
+                }
+
+                const std::string relativePath =
+                    "cdn/config/" + hexPairPath(plan.ckey);
+                const std::string destination = joinPath(
+                    workspaceRoot(options), relativePath);
+
+                std::vector<uint8_t> decoded;
+                std::string decodeError;
+
+                if (pathExists(destination) &&
+                    decodeAndVerifyCkey(
+                        destination, plan.ckey, plan.expectedSize,
+                        decoded, decodeError))
+                {
+                    ManifestFileEntry existingEntry;
+                    existingEntry.logicalName = plan.logicalName;
+                    existingEntry.ckey = plan.ckey;
+                    existingEntry.ekey = plan.ekeys[0];
+                    existingEntry.relativeOutputPath = relativePath;
+                    existingEntry.expectedSize = plan.expectedSize;
+                    existingEntry.expectedDecodedSize = plan.expectedSize;
+                    existingEntry.expectedEncodedSize =
+                        plan.expectedEncodedSize;
+                    existingEntry.expectedChecksum = plan.ckey;
+                    existingEntry.actualChecksum = plan.ckey;
+                    existingEntry.actualSize =
+                        static_cast<long long>(decoded.size());
+                    existingEntry.verification =
+                        VerificationLevel::BlteFrames;
+                    existingEntry.status =
+                        FileStatus::SkippedExisting;
+                    existingEntry.required = true;
+
+                    if (!hostBases.empty())
+                    {
+                        existingEntry.cdnUrl = metadataObjectUrl(
+                            hostBases[0], plan.ekeys[0]);
+                    }
+
+                    result.files.push_back(existingEntry);
+                    result.summary.metadataFilesCompleted += 1;
+                    continue;
+                }
+
+                std::vector<DownloadAttempt> attempts;
+                ManifestFileEntry entry;
+                std::string lastError;
+                bool acquired = false;
+
+                for (size_t v = 0; v < plan.ekeys.size(); ++v)
+                {
+                    long long encodedSize = -1;
+
+                    if (v < plan.encodedSizes.size())
+                        encodedSize = plan.encodedSizes[v];
+
+                    ManifestFileEntry candidateEntry;
+                    std::string candidateError;
+
+                    if (acquireMetadataObject(
+                            hostBases, plan.ckey, plan.ekeys[v],
+                            plan.expectedSize, encodedSize,
+                            options, httpOptions, log,
+                            candidateEntry, attempts, candidateError))
+                    {
+                        entry = candidateEntry;
+                        acquired = true;
+                        break;
+                    }
+
+                    entry = candidateEntry;
+                    lastError = candidateError;
+                }
+
+                entry.logicalName = plan.logicalName;
+                entry.ckey = plan.ckey;
+                entry.expectedSize = plan.expectedSize;
+                entry.expectedDecodedSize = plan.expectedSize;
+                entry.expectedChecksum = plan.ckey;
+                entry.required = true;
+
+                if (acquired)
+                {
+                    entry.status = FileStatus::Downloaded;
+                    entry.verification = VerificationLevel::BlteFrames;
+                    result.files.push_back(entry);
+                    result.summary.metadataFilesCompleted += 1;
+                    continue;
+                }
+
+                entry.status = FileStatus::Failed;
+                entry.detail = lastError;
+                entry.relativeOutputPath = relativePath;
+                result.files.push_back(entry);
+                result.requiredFailure = true;
+                continue;
+            }
+
             const std::string relativePath =
                 "cdn/config/" + hexPairPath(plan.hash);
             const std::string destination = joinPath(
-                options.outputDirectory, relativePath);
+                workspaceRoot(options), relativePath);
 
             std::vector<std::string> urls;
 
@@ -1533,28 +2281,57 @@ namespace bfa_cdn_downloader
             {
                 const std::string looseHash = looseHashes[i];
                 const long long looseSize = looseSizes[i];
-                const std::string relativePath =
-                    "cdn/data/" + hexPairPath(looseHash);
+                const bool isPatchIndex =
+                    looseNames[i] == "patch-file-index";
+                std::string relativePath;
+
+                if (useEkey && isPatchIndex)
+                    relativePath = "cdn/patch/" + hexPairPath(looseHash);
+                else
+                    relativePath = "cdn/data/" + hexPairPath(looseHash);
+
                 const std::string destination = joinPath(
-                    options.outputDirectory, relativePath);
+                    workspaceRoot(options), relativePath);
 
                 std::vector<std::string> urls;
 
-                for (size_t h = 0; h < hostBases.size(); ++h)
+                if (useEkey)
                 {
-                    urls.push_back(
-                        hostBases[h] + "/data/" +
-                        hexPairPath(looseHash));
+                    for (size_t h = 0; h < hostBases.size(); ++h)
+                    {
+                        if (isPatchIndex)
+                        {
+                            urls.push_back(loosePatchIndexUrl(
+                                hostBases[h], looseHash));
+                        }
+                        else
+                        {
+                            urls.push_back(looseFileIndexUrl(
+                                hostBases[h], looseHash));
+                        }
+                    }
                 }
-
-                for (size_t h = 0; h < hostBases.size(); ++h)
+                else
                 {
-                    urls.push_back(
-                        hostBases[h] + "/config/" +
-                        hexPairPath(looseHash));
+                    for (size_t h = 0; h < hostBases.size(); ++h)
+                    {
+                        urls.push_back(
+                            hostBases[h] + "/data/" +
+                            hexPairPath(looseHash));
+                    }
+
+                    for (size_t h = 0; h < hostBases.size(); ++h)
+                    {
+                        urls.push_back(
+                            hostBases[h] + "/config/" +
+                            hexPairPath(looseHash));
+                    }
                 }
 
                 ManifestFileEntry entry;
+                entry.ckey = looseHash;
+                entry.ekey = looseHash;
+                entry.required = useEkey;
                 bool looseUsable = false;
 
                 // Config-listed loose index sizes are advisory; the
@@ -1600,6 +2377,11 @@ namespace bfa_cdn_downloader
                         noFragments, httpOptions, options.verbose,
                         log, entry, attempts, purged);
 
+                    entry.logicalName = looseNames[i];
+                    entry.ckey = looseHash;
+                    entry.ekey = looseHash;
+                    entry.required = useEkey;
+
                     if (ok)
                     {
                         std::vector<uint8_t> content;
@@ -1619,6 +2401,8 @@ namespace bfa_cdn_downloader
                                         IndexStructure;
                                 entry.expectedChecksum = looseHash;
                                 entry.actualChecksum = looseHash;
+                                markSuccessfulAttempts(
+                                    entry, "index-structure");
 
                                 if (looseSize >= 0 &&
                                     static_cast<long long>(
@@ -1667,6 +2451,107 @@ namespace bfa_cdn_downloader
                 if (entry.expectedSize < 0)
                     entry.expectedSize = looseSize;
 
+                if (useEkey && entry.status == FileStatus::Failed)
+                    result.requiredFailure = true;
+
+                result.files.push_back(entry);
+            }
+        }
+
+        // Patch-index acquisition is independent of patch payloads.
+        // The verified Firestorm route is /patch/<EKey>.index.
+        if (useEkey && options.withPatchIndexes)
+        {
+            for (size_t i = 0;
+                i < result.cdnConfig.patchArchives.size(); ++i)
+            {
+                const std::string archiveHash =
+                    result.cdnConfig.patchArchives[i];
+                const std::string relativePath =
+                    "cdn/patch/" + hexPairPath(archiveHash) + ".index";
+                const std::string destination = joinPath(
+                    workspaceRoot(options), relativePath);
+
+                std::vector<std::string> urls;
+
+                for (size_t h = 0; h < hostBases.size(); ++h)
+                {
+                    urls.push_back(patchArchiveIndexUrl(
+                        hostBases[h], archiveHash));
+                }
+
+                ManifestFileEntry entry;
+                entry.logicalName =
+                    "patch-archive-index-" + archiveHash;
+                entry.ckey = archiveHash;
+                entry.ekey = archiveHash;
+                entry.required = false;
+                entry.relativeOutputPath = relativePath;
+                entry.attempts.clear();
+
+                std::vector<DownloadAttempt> attempts;
+                bool purged = false;
+                const bool downloaded = downloadVerifiedFile(
+                    urls, destination, relativePath,
+                    entry.logicalName, std::string(), -1,
+                    ContentExpectation::StructuralIndex,
+                    std::vector<uint64_t>(), httpOptions,
+                    options.verbose, log, entry, attempts, purged);
+
+                entry.logicalName =
+                    "patch-archive-index-" + archiveHash;
+                entry.ckey = archiveHash;
+                entry.ekey = archiveHash;
+                entry.required = false;
+
+                bool valid = false;
+
+                if (downloaded)
+                {
+                    std::vector<uint8_t> content;
+                    std::string indexError;
+
+                    if (readFileWhole(destination, content, indexError))
+                    {
+                        ArchiveIndexInfo info;
+
+                        if (parseAndVerifyArchiveIndex(
+                                content, archiveHash, info, indexError))
+                        {
+                            entry.actualSize =
+                                static_cast<long long>(content.size());
+                            entry.verification =
+                                VerificationLevel::IndexStructure;
+                            entry.expectedChecksum = archiveHash;
+                            entry.actualChecksum = archiveHash;
+                            markSuccessfulAttempts(
+                                entry, "index-structure");
+                            entry.status = FileStatus::Downloaded;
+                            valid = true;
+                        }
+                        else
+                        {
+                            entry.detail = indexError;
+                        }
+                    }
+                    else
+                    {
+                        entry.detail = indexError;
+                    }
+                }
+
+                if (!valid)
+                {
+                    entry.status = FileStatus::Failed;
+                    removeFileIfExists(destination, error);
+                    if (entry.detail.empty())
+                        entry.detail = "patch index unavailable";
+                }
+                else
+                {
+                    result.summary.patchArchiveCountCompleted += 1;
+                }
+
                 result.files.push_back(entry);
             }
         }
@@ -1679,20 +2564,35 @@ namespace bfa_cdn_downloader
             [&](const std::string& archiveHash,
                 long long expectedIndexSize,
                 const std::string& logicalPrefix,
+                bool isPatchArchive,
                 size_t& completedCounter)
         {
+            const bool usePatchRoute = useEkey && isPatchArchive;
+            std::string routeRoot = "data";
+
+            if (usePatchRoute)
+                routeRoot = "patch";
             const std::string indexRelative =
-                "cdn/data/" + hexPairPath(archiveHash) + ".index";
+                "cdn/" + routeRoot + "/" + hexPairPath(archiveHash) +
+                ".index";
             const std::string indexPath = joinPath(
-                options.outputDirectory, indexRelative);
+                workspaceRoot(options), indexRelative);
 
             std::vector<std::string> indexUrls;
 
             for (size_t h = 0; h < hostBases.size(); ++h)
             {
-                indexUrls.push_back(
-                    hostBases[h] + "/data/" +
-                    hexPairPath(archiveHash) + ".index");
+                if (usePatchRoute)
+                {
+                    indexUrls.push_back(patchArchiveIndexUrl(
+                        hostBases[h], archiveHash));
+                }
+                else
+                {
+                    indexUrls.push_back(
+                        hostBases[h] + "/data/" +
+                        hexPairPath(archiveHash) + ".index");
+                }
             }
 
             ManifestFileEntry indexEntry;
@@ -1837,8 +2737,9 @@ namespace bfa_cdn_downloader
                 return;
             }
 
-            // Parse the index to obtain the exact archive size and
-            // fragment offsets.
+            // Parse the index into a deterministic fragment plan. The
+            // archive extent is the sparse file size, never the amount
+            // of data transferred.
             ArchiveIndexInfo info;
             std::string indexError;
 
@@ -1851,84 +2752,115 @@ namespace bfa_cdn_downloader
                 return;
             }
 
-            const long long expectedArchiveSize =
-                static_cast<long long>(info.maximumFragmentEnd);
-
             const std::string archiveRelative =
-                "cdn/data/" + hexPairPath(archiveHash);
+                "cdn/" + routeRoot + "/" + hexPairPath(archiveHash);
             const std::string archivePath = joinPath(
-                options.outputDirectory, archiveRelative);
+                workspaceRoot(options), archiveRelative);
+
+            std::vector<ArchiveFragmentPlan> fragmentPlan;
+            std::string planError;
+
+            if (!buildArchiveFragmentPlan(
+                    info, archiveHash, routeRoot, archiveRelative,
+                    fragmentPlan, planError))
+            {
+                result.warnings.push_back(
+                    logicalPrefix + " " + archiveHash +
+                    ": " + planError);
+                return;
+            }
 
             std::vector<std::string> archiveUrls;
 
             for (size_t h = 0; h < hostBases.size(); ++h)
             {
-                archiveUrls.push_back(
-                    hostBases[h] + "/data/" +
-                    hexPairPath(archiveHash));
+                if (usePatchRoute)
+                {
+                    archiveUrls.push_back(patchArchivePayloadUrl(
+                        hostBases[h], archiveHash));
+                }
+                else
+                {
+                    archiveUrls.push_back(
+                        hostBases[h] + "/data/" +
+                        hexPairPath(archiveHash));
+                }
             }
-
-            std::vector<uint64_t> fragmentOffsets;
-            fragmentOffsets.reserve(info.entries.size());
-
-            for (size_t e = 0; e < info.entries.size(); ++e)
-                fragmentOffsets.push_back(
-                    info.entries[e].archiveOffset);
 
             ManifestFileEntry archiveEntry;
+            archiveEntry.logicalName =
+                logicalPrefix + "-" + archiveHash;
+            archiveEntry.ckey = archiveHash;
+            archiveEntry.ekey = archiveHash;
+            archiveEntry.relativeOutputPath = archiveRelative;
+            archiveEntry.expectedSize =
+                static_cast<long long>(info.maximumFragmentEnd);
+            archiveEntry.required = true;
 
-            const long long existingArchiveSize =
-                fileSize(archivePath);
-
-            if (existingArchiveSize == expectedArchiveSize)
-            {
-                archiveEntry.logicalName =
-                    logicalPrefix + "-" + archiveHash;
-                archiveEntry.relativeOutputPath = archiveRelative;
+            if (!archiveUrls.empty())
                 archiveEntry.cdnUrl = archiveUrls[0];
-                archiveEntry.expectedSize = expectedArchiveSize;
-                archiveEntry.actualSize = existingArchiveSize;
-                archiveEntry.verification =
-                    VerificationLevel::SizeOnly;
-                archiveEntry.status = FileStatus::SkippedExisting;
-                archiveEntry.detail =
-                    "existing file size matches the index-derived "
-                    "archive size; fragment magics not re-checked";
-                result.files.push_back(archiveEntry);
-                completedCounter += 1;
-                return;
+
+            std::vector<ManifestAttempt> archiveAttempts;
+            bool archiveComplete = false;
+            bool archiveSkipped = false;
+            std::string archiveError;
+            if (progress != nullptr)
+            {
+                progress->setPhase("archives");
+                progress->setArchive(
+                    completedCounter, plannedArchives, archiveHash);
             }
 
-            std::vector<DownloadAttempt> archiveAttempts;
-            bool archivePurged = false;
+            const bool archiveOk = acquireArchivePayload(
+                fragmentPlan, archiveUrls, archivePath, archiveRelative,
+                options.maxArchiveFragments, options.jobs, httpOptions,
+                options.verbose, progress, log, archiveAttempts,
+                archiveComplete, archiveSkipped, archiveError);
 
-            const bool archiveOk = downloadVerifiedFile(
-                archiveUrls, archivePath, archiveRelative,
-                logicalPrefix + "-" + archiveHash, std::string(),
-                expectedArchiveSize,
-                ContentExpectation::ArchiveData,
-                fragmentOffsets, httpOptions, options.verbose,
-                log, archiveEntry, archiveAttempts, archivePurged);
+            archiveEntry.attempts = archiveAttempts;
 
-            if (!archiveOk && archivePurged)
+            if (archiveSkipped)
             {
-                archiveEntry.purgedFromCdn = true;
+                archiveEntry.actualSize = fileSize(archivePath);
+                archiveEntry.verification =
+                    VerificationLevel::ArchiveFragments;
+                archiveEntry.status = FileStatus::SkippedExisting;
                 archiveEntry.detail =
-                    "HTTP 404 on every candidate host/path - object "
-                    "purged from this CDN";
-
-                if (!options.allowMissing)
-                    ++purgedHardFailures;
-
+                    "all indexed fragments revalidated by EKey MD5";
+                completedCounter += 1;
+            }
+            else if (archiveOk && archiveComplete)
+            {
+                archiveEntry.actualSize = fileSize(archivePath);
+                archiveEntry.verification =
+                    VerificationLevel::ArchiveFragments;
+                archiveEntry.status = FileStatus::Downloaded;
+                archiveEntry.detail =
+                    "all indexed fragments verified by EKey MD5";
+                completedCounter += 1;
+            }
+            else if (archiveOk)
+            {
+                const long long partialSize =
+                    fileSize(archivePath + ".part");
+                archiveEntry.actualSize = partialSize;
+                archiveEntry.verification =
+                    VerificationLevel::ArchiveFragments;
+                archiveEntry.status = FileStatus::Partial;
+                archiveEntry.detail = archiveError;
+            }
+            else
+            {
+                archiveEntry.actualSize =
+                    fileSize(archivePath + ".part");
+                archiveEntry.status = FileStatus::Failed;
+                archiveEntry.detail = archiveError;
                 result.warnings.push_back(
                     logicalPrefix + " " + archiveHash +
-                    " is not available on the CDN (purged)");
+                    ": fragment acquisition failed: " + archiveError);
             }
 
             result.files.push_back(archiveEntry);
-
-            if (archiveOk)
-                completedCounter += 1;
         };
 
         for (size_t i = 0; i < plannedArchives; ++i)
@@ -1945,6 +2877,7 @@ namespace bfa_cdn_downloader
                 result.cdnConfig.archives[i],
                 expectedIndexSize,
                 "archive",
+                false,
                 result.summary.archiveCountCompleted);
         }
 
@@ -1962,6 +2895,7 @@ namespace bfa_cdn_downloader
                 result.cdnConfig.patchArchives[i],
                 expectedIndexSize,
                 "patch-archive",
+                true,
                 result.summary.patchArchiveCountCompleted);
         }
 
@@ -1969,6 +2903,9 @@ namespace bfa_cdn_downloader
         // Step 8: exit code.
         // ---------------------------------------------------------
         result.exitCode = 0;
+
+        if (useEkey && result.requiredFailure)
+            result.exitCode = 1;
 
         for (size_t i = 0; i < result.files.size(); ++i)
         {
@@ -1978,8 +2915,11 @@ namespace bfa_cdn_downloader
             if (result.files[i].status == FileStatus::Failed &&
                 !result.files[i].purgedFromCdn)
             {
-                result.exitCode = 1;
-                break;
+                if (!useEkey || result.files[i].required)
+                {
+                    result.exitCode = 1;
+                    break;
+                }
             }
         }
 
@@ -1988,6 +2928,27 @@ namespace bfa_cdn_downloader
 
         if (result.buildConfig.valid == false && !options.dryRun)
             result.exitCode = 1;
+
+        if (result.exitCode == 0)
+        {
+            bool optionalFailure = false;
+
+            for (size_t i = 0; i < result.files.size(); ++i)
+            {
+                if (result.files[i].status == FileStatus::Failed ||
+                    result.files[i].status == FileStatus::Partial)
+                    optionalFailure = true;
+            }
+
+            if (optionalFailure)
+                result.completion = "partial";
+            else
+                result.completion = "complete";
+        }
+        else
+        {
+            result.completion = "failed";
+        }
 
         return true;
     }

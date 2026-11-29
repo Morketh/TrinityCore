@@ -38,14 +38,20 @@ endif()
 
 set(BFA_DOWNLOADER_SOURCES
     cdn_types.cpp
+    archive_acquisition.cpp
+    casc_storage.cpp
     cli.cpp
+    encoding_table.cpp
     blte.cpp
     casc_index.cpp
     download_session.cpp
     exe_discovery.cpp
     file_backend.cpp
     http_client.cpp
+    install_layout.cpp
     ngdp_parse.cpp
+    ngdp_routes.cpp
+    progress.cpp
 )
 
 # OpenSSL: prefer the TrinityCore dep interface target in-tree.
@@ -62,6 +68,8 @@ else()
     set(BFA_DOWNLOADER_CRYPTO_LIB OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
+find_package(ZLIB REQUIRED)
+
 add_executable(bfa_cdn_downloader
     ${BFA_DOWNLOADER_SOURCES}
     main.cpp
@@ -69,6 +77,7 @@ add_executable(bfa_cdn_downloader
 
 target_link_libraries(bfa_cdn_downloader
     PRIVATE ${BFA_DOWNLOADER_CRYPTO_LIB}
+            ZLIB::ZLIB
             ${BFA_DOWNLOADER_WIN32_LIBS})
 
 if(NOT WIN32)
@@ -103,6 +112,7 @@ if(BFA_DOWNLOADER_TESTS)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(bfa_cdn_downloader_unit_tests
         PRIVATE ${BFA_DOWNLOADER_CRYPTO_LIB}
+                ZLIB::ZLIB
                 ${BFA_DOWNLOADER_WIN32_LIBS})
 
     if(NOT WIN32)
@@ -125,6 +135,7 @@ if(BFA_DOWNLOADER_TESTS)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(bfa_cdn_downloader_integration_tests
         PRIVATE ${BFA_DOWNLOADER_CRYPTO_LIB}
+                ZLIB::ZLIB
                 ${BFA_DOWNLOADER_WIN32_LIBS})
 
     if(NOT WIN32)

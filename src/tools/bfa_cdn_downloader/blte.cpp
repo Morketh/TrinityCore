@@ -2,7 +2,10 @@
 #include "hash_utils.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <fstream>
+
+#include <zlib.h>
 
 namespace bfa_cdn_downloader
 {
@@ -310,5 +313,266 @@ namespace bfa_cdn_downloader
 
         level = VerificationLevel::BlteFrames;
         return true;
+    }
+
+    namespace
+    {
+        bool decodeFrame(
+            const uint8_t* frame,
+            size_t frameSize,
+            uint32_t logicalSize,
+            std::vector<uint8_t>& output,
+            std::string& errorOut)
+        {
+            if (frameSize == 0)
+            {
+                errorOut = "zero-length BLTE frame";
+                return false;
+            }
+
+            const uint8_t mode = frame[0];
+            const uint8_t* payload = frame + 1;
+            const size_t payloadSize = frameSize - 1;
+
+            if (mode == 0x4E)
+            {
+                if (payloadSize != logicalSize)
+                {
+                    errorOut = "uncompressed BLTE frame size mismatch";
+                    return false;
+                }
+
+                output.insert(output.end(), payload, payload + payloadSize);
+                return true;
+            }
+
+            if (mode == 0x5A)
+            {
+                std::vector<uint8_t> inflated(logicalSize);
+                uLongf destinationSize = static_cast<uLongf>(logicalSize);
+                const int result = uncompress(
+                    inflated.data(),
+                    &destinationSize,
+                    payload,
+                    static_cast<uLong>(payloadSize));
+
+                if (result != Z_OK ||
+                    destinationSize != static_cast<uLongf>(logicalSize))
+                {
+                    errorOut = "zlib BLTE frame decompression failed";
+                    return false;
+                }
+
+                output.insert(
+                    output.end(), inflated.begin(), inflated.end());
+                return true;
+            }
+
+            errorOut = "unsupported BLTE frame mode";
+            return false;
+        }
+    }
+
+    bool decodeBlteBuffer(
+        const std::vector<uint8_t>& encoded,
+        long long expectedDecodedSize,
+        std::vector<uint8_t>& decodedOut,
+        std::string& errorOut)
+    {
+        decodedOut.clear();
+        errorOut.clear();
+
+        if (encoded.size() < 8)
+        {
+            errorOut = "encoded object smaller than BLTE header";
+            return false;
+        }
+
+        if (encoded[0] != 'B' || encoded[1] != 'L' ||
+            encoded[2] != 'T' || encoded[3] != 'E')
+        {
+            errorOut = "encoded object is not BLTE";
+            return false;
+        }
+
+        const uint32_t headerSize =
+            (static_cast<uint32_t>(encoded[4]) << 24) |
+            (static_cast<uint32_t>(encoded[5]) << 16) |
+            (static_cast<uint32_t>(encoded[6]) << 8) |
+            static_cast<uint32_t>(encoded[7]);
+
+        if (headerSize == 0)
+        {
+            const uint8_t mode = encoded[8];
+            const uint8_t* payload = encoded.data() + 9;
+            const size_t payloadSize = encoded.size() - 9;
+
+            if (expectedDecodedSize < 0)
+            {
+                errorOut =
+                    "headerless BLTE requires an expected decoded size";
+                return false;
+            }
+
+            if (mode == 0x4E)
+            {
+                if (payloadSize !=
+                    static_cast<size_t>(expectedDecodedSize))
+                {
+                    errorOut =
+                        "headerless BLTE decoded size mismatch";
+                    return false;
+                }
+
+                decodedOut.assign(payload, payload + payloadSize);
+                return true;
+            }
+
+            if (mode == 0x5A)
+            {
+                decodedOut.resize(
+                    static_cast<size_t>(expectedDecodedSize));
+                uLongf destinationSize = static_cast<uLongf>(
+                    expectedDecodedSize);
+                const int result = uncompress(
+                    decodedOut.data(),
+                    &destinationSize,
+                    payload,
+                    static_cast<uLong>(payloadSize));
+
+                if (result != Z_OK ||
+                    destinationSize != static_cast<uLongf>(
+                        expectedDecodedSize))
+                {
+                    errorOut =
+                        "headerless BLTE zlib decompression failed";
+                    decodedOut.clear();
+                    return false;
+                }
+
+                return true;
+            }
+
+            errorOut = "unsupported headerless BLTE frame mode";
+            return false;
+        }
+
+        BlteHeaderInfo info;
+        std::string headerError;
+
+        if (!parseBlteHeader(encoded, info, headerError))
+        {
+            errorOut = headerError;
+            return false;
+        }
+
+        if (info.headerless || info.headerSize > encoded.size())
+        {
+            errorOut = "invalid BLTE header size";
+            return false;
+        }
+
+        size_t offset = info.headerSize;
+
+        for (size_t i = 0; i < info.blocks.size(); ++i)
+        {
+            const BlteBlockInfo& block = info.blocks[i];
+
+            if (offset + block.rawSize > encoded.size())
+            {
+                errorOut = "truncated BLTE block";
+                return false;
+            }
+
+            std::vector<uint8_t> raw(
+                encoded.begin() + static_cast<std::ptrdiff_t>(offset),
+                encoded.begin() + static_cast<std::ptrdiff_t>(
+                    offset + block.rawSize));
+
+            unsigned char digest[16];
+
+            if (!computeMd5(raw, digest))
+            {
+                errorOut = "BLTE frame MD5 computation failed";
+                return false;
+            }
+
+            if (std::memcmp(digest, block.hash, 16) != 0)
+            {
+                errorOut = "BLTE frame checksum mismatch";
+                return false;
+            }
+
+            if (!decodeFrame(
+                    raw.data(), raw.size(), block.logicalSize,
+                    decodedOut, errorOut))
+                return false;
+
+            offset += block.rawSize;
+        }
+
+        if (offset != encoded.size())
+        {
+            errorOut = "trailing data after BLTE frames";
+            decodedOut.clear();
+            return false;
+        }
+
+        if (expectedDecodedSize >= 0 &&
+            decodedOut.size() !=
+                static_cast<size_t>(expectedDecodedSize))
+        {
+            errorOut = "BLTE decoded size mismatch";
+            decodedOut.clear();
+            return false;
+        }
+
+        return true;
+    }
+
+    bool decodeBlteFile(
+        const std::string& path,
+        long long expectedDecodedSize,
+        std::vector<uint8_t>& decodedOut,
+        std::string& errorOut)
+    {
+        decodedOut.clear();
+        errorOut.clear();
+
+        std::ifstream input(path.c_str(), std::ios::binary);
+
+        if (!input)
+        {
+            errorOut = "could not open BLTE file";
+            return false;
+        }
+
+        input.seekg(0, std::ios::end);
+        const std::streamoff size = input.tellg();
+
+        if (size < 0)
+        {
+            errorOut = "could not determine BLTE file size";
+            return false;
+        }
+
+        input.seekg(0, std::ios::beg);
+
+        std::vector<uint8_t> encoded(static_cast<size_t>(size));
+
+        if (!encoded.empty())
+        {
+            input.read(
+                reinterpret_cast<char*>(encoded.data()), size);
+
+            if (input.gcount() != size)
+            {
+                errorOut = "short read of BLTE file";
+                return false;
+            }
+        }
+
+        return decodeBlteBuffer(
+            encoded, expectedDecodedSize, decodedOut, errorOut);
     }
 }

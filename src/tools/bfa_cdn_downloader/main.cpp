@@ -1,5 +1,9 @@
 #include "cli.hpp"
+#include "../bfa_tools_banner.hpp"
+#include "casc_storage.hpp"
 #include "download_session.hpp"
+#include "install_layout.hpp"
+#include "progress.hpp"
 
 #include <iostream>
 #include <string>
@@ -34,6 +38,19 @@ namespace
         return bfa_cdn_downloader::writeFileWhole(
             manifestPath, bytes, errorOut);
     }
+
+    bool writeTextFile(
+        const std::string& path,
+        const std::string& text,
+        std::string& errorOut)
+    {
+        std::vector<uint8_t> bytes(text.begin(), text.end());
+
+        if (!bfa_cdn_downloader::makeParentDirectories(path, errorOut))
+            return false;
+
+        return bfa_cdn_downloader::writeFileWhole(path, bytes, errorOut);
+    }
 }
 
 int main(int argc, char** argv)
@@ -59,10 +76,173 @@ int main(int argc, char** argv)
         return 2;
     }
 
+    if (!options.headless)
+    {
+        bfa_tools::showBanner(
+            std::cout, "bfa_cdn_downloader",
+            "BFA 8.3.7 build 35662 CDN acquisition and local CASC builder");
+    }
+
+    const OutputMode mode =
+        options.headless ? OutputMode::Headless
+        : (options.tui ? OutputMode::Tui : OutputMode::Plain);
+
+    NullStreamBuffer nullBuffer;
+    std::ostream nullStream(&nullBuffer);
+    std::ostream& console =
+        mode == OutputMode::Plain ? std::cout : nullStream;
+    std::ostream& errors =
+        mode == OutputMode::Plain ? std::cerr : nullStream;
+    std::ostream& sessionLog =
+        mode == OutputMode::Plain ? std::cout : nullStream;
+
+    ProgressReporter progress(mode, std::cout);
+    progress.start();
+
     SessionResult result;
 
     const bool sessionRan =
-        runDownloadSession(options, result, std::cout);
+        runDownloadSession(options, result, sessionLog, &progress);
+
+    InstallResult installResult;
+
+    if (sessionRan && !options.installDirectory.empty())
+    {
+        std::string installError;
+
+        if (!materializeInstallation(
+                options, result, installResult, installError))
+        {
+            installResult.error = installError;
+            const std::string failedManifest = joinPath(
+                workspaceRoot(options), "install-manifest.json");
+            const std::string failedJson = renderInstallationManifest(
+                options, result, installResult,
+                currentUtcTimestamp());
+            std::vector<uint8_t> failedBytes(
+                failedJson.begin(), failedJson.end());
+            std::string failedManifestError;
+
+            if (!makeParentDirectories(
+                    failedManifest, failedManifestError) ||
+                !writeFileWhole(
+                    failedManifest, failedBytes,
+                    failedManifestError))
+            {
+                errors << "Installation manifest: FAILED ("
+                          << failedManifestError << ")\n";
+            }
+
+            errors << "Installation: FAILED (" << installError
+                      << ")\n";
+            result.exitCode = 1;
+        }
+        else
+        {
+            const std::string installManifest = joinPath(
+                workspaceRoot(options), "install-manifest.json");
+            const std::string installJson =
+                renderInstallationManifest(
+                    options, result, installResult,
+                    currentUtcTimestamp());
+            std::vector<uint8_t> installBytes(
+                installJson.begin(), installJson.end());
+            std::string installManifestError;
+
+            if (!makeParentDirectories(
+                    installManifest, installManifestError) ||
+                !writeFileWhole(
+                    installManifest, installBytes,
+                    installManifestError))
+            {
+                errors << "Installation manifest: FAILED ("
+                          << installManifestError << ")\n";
+                result.exitCode = 1;
+            }
+            else
+            {
+                console << "Installation: "
+                          << installResult.state << " ("
+                          << installResult.metadataInstalled
+                          << " metadata, "
+                          << installResult.looseIndexesInstalled
+                          << " loose indexes, "
+                          << installResult.archiveIndexesInstalled
+                          << " archive indexes, "
+                          << installResult.dataArchivesInstalled
+                          << " data payloads, "
+                          << installResult.patchArchivesInstalled
+                          << " patch payloads; seed files "
+                          << installResult.importedSeedFiles << ")\n";
+                console << "Install manifest: "
+                          << installManifest << '\n';
+            }
+        }
+    }
+
+    CascStorageResult cascStorage;
+
+    if (sessionRan && !options.cascStorageDirectory.empty())
+    {
+        std::string storageError;
+
+        if (!materializeCascStorage(
+                options, result, cascStorage, storageError))
+        {
+            cascStorage.error = storageError;
+
+            const std::string storageManifest = joinPath(
+                workspaceRoot(options), "storage-manifest.json");
+            std::string manifestWriteError;
+
+            if (!writeTextFile(
+                    storageManifest,
+                    renderCascStorageManifest(
+                        options, result, cascStorage,
+                        currentUtcTimestamp()),
+                    manifestWriteError))
+            {
+                errors << "CASC storage manifest: FAILED ("
+                          << manifestWriteError << ")\n";
+            }
+
+            errors << "CASC storage: FAILED (" << storageError
+                      << ")\n";
+            result.exitCode = 1;
+        }
+        else
+        {
+            const std::string storageManifest = joinPath(
+                workspaceRoot(options), "storage-manifest.json");
+            std::string manifestWriteError;
+
+            if (!writeTextFile(
+                    storageManifest,
+                    renderCascStorageManifest(
+                        options, result, cascStorage,
+                        currentUtcTimestamp()),
+                    manifestWriteError))
+            {
+                errors << "CASC storage manifest: FAILED ("
+                          << manifestWriteError << ")\n";
+                result.exitCode = 1;
+            }
+            else
+            {
+                console << "CASC storage: " << cascStorage.state
+                          << " (" << cascStorage.recordsWritten
+                          << " records, "
+                          << cascStorage.archivesWritten
+                          << " archives, "
+                          << cascStorage.populatedBuckets
+                          << " populated buckets, "
+                          << cascStorage.emptyBuckets
+                          << " empty buckets)\n";
+                console << "CASC storage manifest: "
+                          << storageManifest << '\n';
+            }
+        }
+    }
 
     // Always attempt to persist what was achieved.
     if (result.discoverySucceeded || sessionRan)
@@ -70,26 +250,47 @@ int main(int argc, char** argv)
         std::string manifestError;
 
         if (!writeManifestFile(
-                options.outputDirectory, options, result,
+                workspaceRoot(options), options, result,
                 manifestError))
         {
-            std::cerr << "Manifest: FAILED (" << manifestError
+            errors << "Manifest: FAILED (" << manifestError
                       << ")\n";
         }
         else
         {
-            std::cout << "Manifest: "
+            console << "Manifest: "
                       << joinPath(
-                             options.outputDirectory,
+                             workspaceRoot(options),
                              "manifest.json")
                       << '\n';
         }
     }
 
+    progress.stop();
+
     if (!sessionRan)
     {
-        std::cerr << "Session: FAILED before asset stage\n";
+        errors << "Session: FAILED before asset stage\n";
         return 1;
+    }
+
+    if (mode == OutputMode::Tui)
+    {
+        console << "Manifest: " << joinPath(
+            workspaceRoot(options), "manifest.json") << '\n';
+
+        if (!options.installDirectory.empty())
+        {
+            console << "Install manifest: " << joinPath(
+                workspaceRoot(options), "install-manifest.json") << '\n';
+        }
+
+        if (!options.cascStorageDirectory.empty())
+        {
+            console << "CASC storage manifest: " << joinPath(
+                workspaceRoot(options), "storage-manifest.json")
+                << '\n';
+        }
     }
 
     // Summary line.
@@ -109,15 +310,15 @@ int main(int argc, char** argv)
             ++skippedFiles;
     }
 
-    std::cout << "Summary: " << downloadedFiles << " downloaded, "
+    console << "Summary: " << downloadedFiles << " downloaded, "
               << skippedFiles << " revalidated-existing, "
               << failedFiles << " failed\n";
 
     for (size_t i = 0; i < result.warnings.size(); ++i)
-        std::cout << "Warning: " << result.warnings[i] << '\n';
+        console << "Warning: " << result.warnings[i] << '\n';
 
     for (size_t i = 0; i < result.unresolved.size(); ++i)
-        std::cout << "Unresolved: " << result.unresolved[i] << '\n';
+        console << "Unresolved: " << result.unresolved[i] << '\n';
 
     return result.exitCode;
 }

@@ -67,6 +67,8 @@ namespace bfa_cdn_downloader
                 return "downloaded";
             case FileStatus::SkippedExisting:
                 return "skipped-existing";
+            case FileStatus::Partial:
+                return "partial";
             case FileStatus::Failed:
                 return "failed";
         }
