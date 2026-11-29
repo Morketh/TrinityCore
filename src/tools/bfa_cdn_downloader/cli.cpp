@@ -1,6 +1,9 @@
 #include "cli.hpp"
 
+#include "../bfa_help_format.hpp"
+
 #include <cstdlib>
+#include <sstream>
 #include <string>
 
 namespace bfa_cdn_downloader
@@ -76,92 +79,47 @@ namespace bfa_cdn_downloader
 
     std::string cliUsageText(const char* programName)
     {
-        std::string usage;
-        usage += "Usage: ";
-        usage += programName;
-        usage += " --exe <path-to-Wow.exe> [options]\n";
-        usage += "\n";
-        usage += "Discovers the CDN configuration embedded in the supplied\n";
-        usage += "executable, resolves the NGDP metadata chain, and downloads\n";
-        usage += "integrity-verified assets into the output directory.\n";
-        usage += "\n";
-        usage += "Options:\n";
-        usage += "  --exe <path>            Required. Executable to inspect.\n";
-        usage += "  --output <directory>    GAME_CLIENT_ROOT: the directory that\n";
-        usage += "                          becomes a WoW client root (default:\n";
-        usage += "                          bfa_cdn_output). Acquisition state\n";
-        usage += "                          goes to <root>/.acquisition unless\n";
-        usage += "                          --work-dir is given.\n";
-        usage += "  --work-dir <directory>  Acquisition workspace (CDN metadata,\n";
-        usage += "                          indexes, fragments, manifests).\n";
-        usage += "                          Default: <output>/.acquisition.\n";
-        usage += "  --install-dir <directory>\n";
-        usage += "                          Materialize a client Data tree from\n";
-        usage += "                          the acquired assets. Optional.\n";
-        usage += "  --casc-seed-data <dir>  Optional existing local CASC Data\n";
-        usage += "                          directory whose data.NNN and .idx\n";
-        usage += "                          files seed Data/data for reader\n";
-        usage += "                          validation; imported files are marked\n";
-        usage += "                          partial, never complete.\n";
-        usage += "  --casc-storage <dir>    Build a CascLib-readable local CASC\n";
-        usage += "                          storage (Data/data archives plus 16\n";
-        usage += "                          V2 bucket indexes) from the acquired\n";
-        usage += "                          data archives. Records are copied\n";
-        usage += "                          verbatim; EKey-prefix collisions\n";
-        usage += "                          abort the build.\n";
-        usage += "  --casc-synthetic-metadata\n";
-        usage += "                          With --casc-storage: wrap the five\n";
-        usage += "                          required loose metadata objects\n";
-        usage += "                          (encoding, root, download,\n";
-        usage += "                          install, size) in synthetic\n";
-        usage += "                          30-byte local headers so the\n";
-        usage += "                          storage can be opened. The header\n";
-        usage += "                          checksum is zeroed (offset-bound\n";
-        usage += "                          value is unavailable).\n";
-        usage += "  --casc-reconstruct-archive-headers\n";
-        usage += "                          With --casc-storage: wrap verified\n";
-        usage += "                          raw-BLTE CDN archive records in a\n";
-        usage += "                          rebuilt 30-byte local header. The\n";
-        usage += "                          payload stays byte-identical, the\n";
-        usage += "                          archive is repacked in plan order,\n";
-        usage += "                          and the checksum is zeroed.\n";
-        usage += "  --jobs <n>              Parallel fragment transfers (1-64),\n";
-        usage += "                          default 1. Also accepts --jobs=n.\n";
-        usage += "  --tui                   Live progress screen with speed,\n";
-        usage += "                          totals and ETA (falls back to a\n";
-        usage += "                          periodic line when stdout is not a\n";
-        usage += "                          terminal).\n";
-        usage += "  --headless              No console output at all; use the\n";
-        usage += "                          exit code and manifest.json.\n";
-        usage += "  --region <region>       Region row to select from the NGDP\n";
-        usage += "                          tables (default: us).\n";
-        usage += "  --dry-run               Resolve and report without\n";
-        usage += "                          downloading assets.\n";
-        usage += "  --with-archives[=N|all] Also download data archives and\n";
-        usage += "                          their indices (default: metadata\n";
-        usage += "                          only; N limits the archive count).\n";
-        usage += "  --with-patch-archives[=N|all]\n";
-        usage += "                          Also download patch archives and\n";
-        usage += "                          their indices (default: off).\n";
-        usage += "  --with-patch-indexes    Acquire and structurally validate\n";
-        usage += "                          all patch archive indexes without\n";
-        usage += "                          downloading patch payloads.\n";
-        usage += "  --max-archive-fragments=N\n";
-        usage += "                          Bound each requested archive to the\n";
-        usage += "                          first N indexed fragments (default:\n";
-        usage += "                          all fragments).\n";
-        usage += "  --allow-missing         Treat objects purged from the CDN\n";
-        usage += "                          (HTTP 404 on every candidate host)\n";
-        usage += "                          as warnings instead of failures.\n";
-        usage += "  --timeout <seconds>     Network timeout (default: 30).\n";
-        usage += "  --allow-insecure-tls    Accept unverifiable TLS certs\n";
-        usage += "                          (off by default; recorded in the\n";
-        usage += "                          manifest when used).\n";
-        usage += "  --verbose               Detailed diagnostics.\n";
-        usage += "  --help                  This message.\n";
-        usage += "\n";
-        usage += "Exit codes: 0 success, 1 runtime failure, 2 usage error.\n";
-        return usage;
+        static const bfa_tools::HelpEntry options[] =
+        {
+            { "--exe <path>", "Required. Executable to inspect." },
+            { "--output <directory>", "GAME_CLIENT_ROOT: the directory that becomes a WoW client root (default: bfa_cdn_output). Acquisition state goes to <root>/.acquisition unless --work-dir is given." },
+            { "--work-dir <directory>", "Acquisition workspace (CDN metadata, indexes, fragments, manifests). Default: <output>/.acquisition." },
+            { "--install-dir <directory>", "Materialize a client Data tree from the acquired assets. Optional." },
+            { "--casc-seed-data <dir>", "Optional existing local CASC Data directory whose data.NNN and .idx files seed Data/data for reader validation; imported files are marked partial, never complete." },
+            { "--casc-storage <dir>", "Build a CascLib-readable local CASC storage (Data/data archives plus 16 V2 bucket indexes) from the acquired data archives. Records are copied verbatim; EKey-prefix collisions abort the build." },
+            { "--casc-synthetic-metadata", "With --casc-storage: wrap the five required loose metadata objects (encoding, root, download, install, size) in synthetic 30-byte local headers so the storage can be opened. The header checksum is zeroed (offset-bound value is unavailable)." },
+            { "--casc-reconstruct-archive-headers", "With --casc-storage: wrap verified raw-BLTE CDN archive records in a rebuilt 30-byte local header. The payload stays byte-identical, the archive is repacked in plan order, and the checksum is zeroed." },
+            { "--jobs <n>", "Parallel fragment transfers (1-64), default 1. Also accepts --jobs=n." },
+            { "--tui", "Live progress screen with speed, totals and ETA (falls back to a periodic line when stdout is not a terminal)." },
+            { "--headless", "No console output at all; use the exit code and manifest.json." },
+            { "--region <region>", "Region row to select from the NGDP tables (default: us)." },
+            { "--dry-run", "Resolve and report without downloading assets." },
+            { "--with-archives[=N|all]", "Also download data archives and their indices (default: metadata only; N limits the archive count)." },
+            { "--with-patch-archives[=N|all]", "Also download patch archives and their indices (default: off)." },
+            { "--with-patch-indexes", "Acquire and structurally validate all patch archive indexes without downloading patch payloads." },
+            { "--max-archive-fragments=N", "Bound each requested archive to the first N indexed fragments (default: all fragments)." },
+            { "--allow-missing", "Treat objects purged from the CDN (HTTP 404 on every candidate host) as warnings instead of failures." },
+            { "--timeout <seconds>", "Network timeout (default: 30)." },
+            { "--allow-insecure-tls", "Accept unverifiable TLS certs (off by default; recorded in the manifest when used)." },
+            { "--verbose", "Detailed diagnostics." },
+            { "--help", "This message." },
+        };
+
+        const unsigned width = bfa_tools::helpWidth();
+
+        std::ostringstream out;
+        out << "Usage: " << programName
+            << " --exe <path-to-Wow.exe> [options]\n\n";
+
+        bfa_tools::printWrapped(out, "Discovers the CDN configuration embedded in the supplied executable, resolves the NGDP metadata chain, and downloads integrity-verified assets into the output directory.", width, "");
+        out << "\nOptions:\n";
+        bfa_tools::printHelpEntries(out, options,
+            sizeof(options) / sizeof(options[0]), width);
+        out << "\n";
+        bfa_tools::printWrapped(out,
+            "Exit codes: 0 success, 1 runtime failure, 2 usage error.",
+            width, "");
+        return out.str();
     }
 
     CliParseResult parseCliOptions(

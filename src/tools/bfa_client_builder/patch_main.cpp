@@ -8,6 +8,7 @@
 #include "patch_pipeline.hpp"
 
 #include "../bfa_tools_banner.hpp"
+#include "../bfa_help_format.hpp"
 #include "preflight.hpp"
 
 #include <iostream>
@@ -21,55 +22,37 @@ namespace
 
     void printUsage(std::ostream& out, const char* executable)
     {
-        out
-            << "Usage: " << executable << " --in <input> --out <output>"
-            << " --server <ip[:port]>\n"
-            << "\n"
-            << "Patch a BFA 8.3.7 build 35662 executable and redirect the\n"
-            << "NGDP versions/cdns discovery endpoints to a CDN you control.\n"
-            << "\n"
-            << "Options:\n"
-            << "  --in PATH      Input executable to patch (required). It must be\n"
-            << "                 a BFA 8.3.7 build 35662 Wow.exe; the patcher\n"
-            << "                 verifies the PE image and the build id before\n"
-            << "                 writing anything. The file is never modified.\n"
-            << "  --out PATH     Output executable (required). It must not exist;\n"
-            << "                 the patcher refuses to overwrite an existing\n"
-            << "                 file or to write over its own input.\n"
-            << "  --server ADDR  CDN endpoint used for NGDP versions/cdns\n"
-            << "                 discovery (required). IPv4 address or hostname,\n"
-            << "                 optionally followed by :port; at most 17\n"
-            << "                 characters; a missing port means HTTP port 80.\n"
-            << "                 It is written into the binary as the runtime\n"
-            << "                 discovery target, which lets a client point at\n"
-            << "                 a local CDN mirror instead of Blizzard.\n"
-            << "  --auth-server ADDR  Authentication host (required). IPv4\n"
-            << "                 address or hostname, optionally :port. The\n"
-            << "                 authentication server and the CDN are\n"
-            << "                 independent hosts and are both checked.\n"
-            << "  --auth-port N  Authentication TCP port (default 1119).\n"
-            << "  --rest-port N  Login REST port on the authentication host\n"
-            << "                 (default 8081). Checked as an optional\n"
-            << "                 service unless --require-rest is given.\n"
-            << "  --require-rest Make the login REST check mandatory.\n"
-            << "  --timeout N    Per-check timeout in seconds (1-120, default\n"
-            << "                 5). Bounds every probe; no check hangs.\n"
-            << "  -h, --help     Show this help and exit (exit code 0).\n"
-            << "\n"
-            << "Preflight is mandatory: every run resolves the CDN and the\n"
-            << "authentication host, connects to both services, fetches\n"
-            << "versions/cdns for build 35662 and a representative metadata\n"
-            << "object before any output is written. A failed check leaves\n"
-            << "no output file and leaves the input untouched.\n"
-            << "\n"
-            << "Exit codes: 0 patched, 1 runtime failure, 2 usage error.\n"
-            << "\n"
-            << "Example:\n"
-            << "  bfa_client_patcher --in Wow.exe --out Wow-local.exe \\\n"
-            << "      --server 127.0.0.1:8080\n"
-            << "\n"
-            << "The server address is supplied at runtime and is never stored\n"
-            << "in the builder source, catalog, or tests.\n";
+        static const bfa_tools::HelpEntry options[] =
+        {
+            { "--in PATH", "Input executable to patch (required). It must be a BFA 8.3.7 build 35662 Wow.exe; the patcher verifies the PE image and the build id before writing anything. The file is never modified." },
+            { "--out PATH", "Output executable (required). It must not exist; the patcher refuses to overwrite an existing file or to write over its own input." },
+            { "--server ADDR", "CDN endpoint used for NGDP versions/cdns discovery (required). IPv4 address or hostname, optionally followed by :port; at most 17 characters; a missing port means HTTP port 80. It is written into the binary as the runtime discovery target, which lets a client point at a local CDN mirror instead of Blizzard." },
+            { "--auth-server ADDR", "Authentication host (required). IPv4 address or hostname, optionally :port. The authentication server and the CDN are independent hosts and are both checked." },
+            { "--auth-port N", "Authentication TCP port (default 1119)." },
+            { "--rest-port N", "Login REST port on the authentication host (default 8081). Checked as an optional service unless --require-rest is given." },
+            { "--require-rest", "Make the login REST check mandatory." },
+            { "--timeout N", "Per-check timeout in seconds (1-120, default 5). Bounds every probe; no check hangs." },
+            { "-h, --help", "Show this help and exit (exit code 0)." },
+        };
+
+        const unsigned width = bfa_tools::helpWidth();
+
+        out << "Usage: " << executable
+            << " --in <input> --out <output> --server <ip[:port]>\n\n";
+
+        bfa_tools::printWrapped(out, "Patch a BFA 8.3.7 build 35662 executable and redirect the NGDP versions/cdns discovery endpoints to a CDN you control.", width, "");
+        out << "\nOptions:\n";
+        bfa_tools::printHelpEntries(out, options,
+            sizeof(options) / sizeof(options[0]), width);
+        out << "\n";
+        bfa_tools::printWrapped(out, "Preflight is mandatory: every run resolves the CDN and the authentication host, connects to both services, fetches versions/cdns for build 35662 and a representative metadata object before any output is written. A failed check leaves no output file and leaves the input untouched.", width, "");
+        out << "\n";
+        bfa_tools::printWrapped(out,
+            "Exit codes: 0 patched, 1 runtime failure, 2 usage error.", width, "");
+        out << "\nExample:\n";
+        out << "  bfa_client_patcher --in Wow.exe --out Wow-local.exe \\\n"
+               "      --server 127.0.0.1:8080\n\n";
+        bfa_tools::printWrapped(out, "The server address is supplied at runtime and is never stored in the builder source, catalog, or tests.", width, "");
     }
 
     struct CommandLineOptions
