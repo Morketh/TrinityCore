@@ -8,6 +8,7 @@
 #include "patch_pipeline.hpp"
 
 #include "../bfa_tools_banner.hpp"
+#include "preflight.hpp"
 
 #include <iostream>
 #include <sstream>
@@ -42,7 +43,24 @@ namespace
             << "                 It is written into the binary as the runtime\n"
             << "                 discovery target, which lets a client point at\n"
             << "                 a local CDN mirror instead of Blizzard.\n"
+            << "  --auth-server ADDR  Authentication host (required). IPv4\n"
+            << "                 address or hostname, optionally :port. The\n"
+            << "                 authentication server and the CDN are\n"
+            << "                 independent hosts and are both checked.\n"
+            << "  --auth-port N  Authentication TCP port (default 1119).\n"
+            << "  --rest-port N  Login REST port on the authentication host\n"
+            << "                 (default 8081). Checked as an optional\n"
+            << "                 service unless --require-rest is given.\n"
+            << "  --require-rest Make the login REST check mandatory.\n"
+            << "  --timeout N    Per-check timeout in seconds (1-120, default\n"
+            << "                 5). Bounds every probe; no check hangs.\n"
             << "  -h, --help     Show this help and exit (exit code 0).\n"
+            << "\n"
+            << "Preflight is mandatory: every run resolves the CDN and the\n"
+            << "authentication host, connects to both services, fetches\n"
+            << "versions/cdns for build 35662 and a representative metadata\n"
+            << "object before any output is written. A failed check leaves\n"
+            << "no output file and leaves the input untouched.\n"
             << "\n"
             << "Exit codes: 0 patched, 1 runtime failure, 2 usage error.\n"
             << "\n"
@@ -59,10 +77,19 @@ namespace
         std::string inputPath;
         std::string outputPath;
         std::string server;
+        std::string authServer;
+        uint16_t authPort;
+        uint16_t restPort;
+        bool requireRest;
+        int timeoutSeconds;
         bool help;
 
         CommandLineOptions()
-            : help(false)
+            : authPort(1119),
+              restPort(8081),
+              requireRest(false),
+              timeoutSeconds(5),
+              help(false)
         {
         }
     };
@@ -110,7 +137,15 @@ namespace
                 hasInlineValue = true;
             }
 
-            if (name != "--in" && name != "--out" && name != "--server")
+            if (name == "--require-rest")
+            {
+                optionsOut.requireRest = true;
+                continue;
+            }
+
+            if (name != "--in" && name != "--out" && name != "--server" &&
+                name != "--auth-server" && name != "--auth-port" &&
+                name != "--rest-port" && name != "--timeout")
             {
                 errorOut = "unknown argument: " + argument;
                 return CommandLineResult::Invalid;
@@ -155,7 +190,7 @@ namespace
                 seenOutput = true;
                 optionsOut.outputPath = value;
             }
-            else
+            else if (name == "--server")
             {
                 if (seenServer)
                 {
@@ -165,6 +200,52 @@ namespace
 
                 seenServer = true;
                 optionsOut.server = value;
+            }
+            else if (name == "--auth-server")
+            {
+                optionsOut.authServer = value;
+            }
+            else if (name == "--auth-port")
+            {
+                char* end = nullptr;
+                const long parsed = std::strtol(value.c_str(), &end, 10);
+
+                if (end == nullptr || *end != '\0' || parsed < 1 ||
+                    parsed > 65535)
+                {
+                    errorOut = "--auth-port must be 1-65535";
+                    return CommandLineResult::Invalid;
+                }
+
+                optionsOut.authPort = static_cast<uint16_t>(parsed);
+            }
+            else if (name == "--rest-port")
+            {
+                char* end = nullptr;
+                const long parsed = std::strtol(value.c_str(), &end, 10);
+
+                if (end == nullptr || *end != '\0' || parsed < 1 ||
+                    parsed > 65535)
+                {
+                    errorOut = "--rest-port must be 1-65535";
+                    return CommandLineResult::Invalid;
+                }
+
+                optionsOut.restPort = static_cast<uint16_t>(parsed);
+            }
+            else if (name == "--timeout")
+            {
+                char* end = nullptr;
+                const long parsed = std::strtol(value.c_str(), &end, 10);
+
+                if (end == nullptr || *end != '\0' || parsed < 1 ||
+                    parsed > 120)
+                {
+                    errorOut = "--timeout must be 1-120 seconds";
+                    return CommandLineResult::Invalid;
+                }
+
+                optionsOut.timeoutSeconds = static_cast<int>(parsed);
             }
         }
 
@@ -183,6 +264,12 @@ namespace
         if (!seenServer)
         {
             errorOut = "--server is required";
+            return CommandLineResult::Invalid;
+        }
+
+        if (optionsOut.authServer.empty())
+        {
+            errorOut = "--auth-server is required";
             return CommandLineResult::Invalid;
         }
 
@@ -492,6 +579,41 @@ int main(int argc, char** argv)
               << operations.size() << '\n';
     std::cout << "Catalog evidence records: "
               << evidence.size() << '\n';
+
+    // Mandatory preflight: nothing is written until every check passes.
+    bfa_client_builder::PreflightOptions preflightOptions;
+    bfa_client_builder::PreflightEndpoint cdnTarget;
+    bfa_client_builder::PreflightEndpoint authTarget;
+
+    if (!bfa_client_builder::parseEndpoint(
+            options.server, 80, cdnTarget) ||
+        !bfa_client_builder::parseEndpoint(
+            options.authServer, options.authPort, authTarget))
+    {
+        std::cerr << "Argument error: malformed endpoint\n";
+        return 2;
+    }
+
+    preflightOptions.cdnHost = cdnTarget.host;
+    preflightOptions.cdnPort = cdnTarget.port;
+    preflightOptions.authHost = authTarget.host;
+    preflightOptions.authPort = authTarget.port;
+    preflightOptions.restPort = options.restPort;
+    preflightOptions.requireRest = options.requireRest;
+    preflightOptions.timeoutSeconds = options.timeoutSeconds;
+
+    std::printf("\nBFA 8.3.7 CLIENT PATCHER -- PREFLIGHT\n");
+
+    bfa_client_builder::PreflightResult preflightResult;
+
+    if (!bfa_client_builder::runPreflight(
+            preflightOptions, preflightResult))
+    {
+        return 1;
+    }
+
+    std::printf("\nPATCHING\n");
+    std::fflush(stdout);
 
     PatchPipelineReport report;
     PatchPipelineError pipelineError = PatchPipelineError::None;
