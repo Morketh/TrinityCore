@@ -74,7 +74,12 @@ include(GroupSources)
 include(AutoCollect)
 
 find_package(PCHSupport)
-find_package(MySQL)
+
+# The MySQL client library is only consumed by the server targets (dep/mysql).
+# Standalone tools must configure and build without MySQL development packages.
+if(SERVERS)
+  find_package(MySQL)
+endif()
 
 if(NOT WITHOUT_GIT)
   find_package(Git)
