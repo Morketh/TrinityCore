@@ -78,6 +78,7 @@ endif()
 add_executable(bfa_client_patcher
     ${BFA_CORE_SOURCES}
     patch_main.cpp
+    preflight.cpp
 )
 target_link_libraries(bfa_client_patcher PRIVATE ${BFA_CRYPTO_LIBS})
 
