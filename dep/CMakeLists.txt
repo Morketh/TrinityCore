@@ -11,17 +11,23 @@
 add_subdirectory(threads)
 
 if(SERVERS OR TOOLS)
-  add_subdirectory(boost)
-  add_subdirectory(process)
   add_subdirectory(zlib)
-  add_subdirectory(g3dlite)
-  add_subdirectory(recastnavigation)
   add_subdirectory(fmt)
   add_subdirectory(SFMT)
-  add_subdirectory(utf8cpp)
-  add_subdirectory(valgrind)
   add_subdirectory(openssl)
   add_subdirectory(jemalloc)
+endif()
+
+# The boost/g3d/detour stack is consumed by the server core and by the
+# extraction tools. The standalone BFA tools do not use it, so it is gated:
+# with SERVERS=0 and TOOLS_EXTRACTORS=0 the tools build without it.
+if(SERVERS OR (TOOLS AND TOOLS_EXTRACTORS))
+  add_subdirectory(boost)
+  add_subdirectory(process)
+  add_subdirectory(g3dlite)
+  add_subdirectory(recastnavigation)
+  add_subdirectory(utf8cpp)
+  add_subdirectory(valgrind)
 endif()
 
 if(SERVERS)
@@ -33,7 +39,7 @@ if(SERVERS)
   add_subdirectory(protobuf)
 endif()
 
-if(TOOLS)
+if(TOOLS AND TOOLS_EXTRACTORS)
   add_subdirectory(bzip2)
   add_subdirectory(CascLib)
 endif()

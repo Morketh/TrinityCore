@@ -213,6 +213,10 @@ def main(argv=None) -> int:
         defines[key.strip()] = value
 
     cmake_targets, artifacts, need_servers, need_tools = resolve(args.targets)
+    # The BFA tools do not use the extractor dependency stack (boost, g3d,
+    # detour); only request it when an extractor target is being built.
+    if cmake_targets and all(t in BFA_TOOLS for t in cmake_targets):
+        defines.setdefault("TOOLS_EXTRACTORS", "0")
     out_dir = Path(args.out).expanduser().resolve()
     build_dir = Path(args.build_dir).expanduser().resolve()
     if out_dir == REPO_ROOT:
