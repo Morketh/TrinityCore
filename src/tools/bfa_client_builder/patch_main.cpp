@@ -1,6 +1,13 @@
 #include "executable_input.hpp"
 #include "patch_catalog.hpp"
+
+#if !defined(BFA_PATCH_CATALOG_API_VERSION) || \
+    BFA_PATCH_CATALOG_API_VERSION != 2
+#error "stale patch_catalog.hpp: rebuild from a clean tree; this patcher requires catalog API version 2 (runtime --server support)"
+#endif
 #include "patch_pipeline.hpp"
+
+#include "../bfa_tools_banner.hpp"
 
 #include <iostream>
 #include <sstream>
@@ -21,12 +28,27 @@ namespace
             << "NGDP versions/cdns discovery endpoints to a CDN you control.\n"
             << "\n"
             << "Options:\n"
-            << "  --in PATH      prepared BFA 35662 executable (required)\n"
-            << "  --out PATH     output executable; must not exist (required)\n"
-            << "  --server ADDR  CDN IPv4 address or hostname, optionally\n"
-            << "                 followed by :port (required; max 17 chars;\n"
-            << "                 omitted port means HTTP port 80)\n"
-            << "  -h, --help     show this help and exit\n"
+            << "  --in PATH      Input executable to patch (required). It must be\n"
+            << "                 a BFA 8.3.7 build 35662 Wow.exe; the patcher\n"
+            << "                 verifies the PE image and the build id before\n"
+            << "                 writing anything. The file is never modified.\n"
+            << "  --out PATH     Output executable (required). It must not exist;\n"
+            << "                 the patcher refuses to overwrite an existing\n"
+            << "                 file or to write over its own input.\n"
+            << "  --server ADDR  CDN endpoint used for NGDP versions/cdns\n"
+            << "                 discovery (required). IPv4 address or hostname,\n"
+            << "                 optionally followed by :port; at most 17\n"
+            << "                 characters; a missing port means HTTP port 80.\n"
+            << "                 It is written into the binary as the runtime\n"
+            << "                 discovery target, which lets a client point at\n"
+            << "                 a local CDN mirror instead of Blizzard.\n"
+            << "  -h, --help     Show this help and exit (exit code 0).\n"
+            << "\n"
+            << "Exit codes: 0 patched, 1 runtime failure, 2 usage error.\n"
+            << "\n"
+            << "Example:\n"
+            << "  bfa_client_patcher --in Wow.exe --out Wow-local.exe \\\n"
+            << "      --server 127.0.0.1:8080\n"
             << "\n"
             << "The server address is supplied at runtime and is never stored\n"
             << "in the builder source, catalog, or tests.\n";
@@ -387,6 +409,9 @@ int main(int argc, char** argv)
 
     if (commandLine == CommandLineResult::HelpRequested)
     {
+        bfa_tools::showBanner(
+            std::cout, "bfa_client_patcher",
+            "BFA 8.3.7 build 35662 client patcher (NGDP redirect)");
         printUsage(std::cout, argv[0]);
         return 0;
     }

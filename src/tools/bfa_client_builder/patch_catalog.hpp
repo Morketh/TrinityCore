@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#define BFA_PATCH_CATALOG_API_VERSION 2
+
 namespace bfa_client_builder
 {
     // Production patch catalog for BFA 8.3.7 / build 35662.
