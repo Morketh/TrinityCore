@@ -258,3 +258,40 @@ executable patch alone cannot move those content requests off Firestorm.
 - Overlapping patch targets are rejected.
 - An existing output file is never overwritten.
 - `src/tools/connection_patcher/` is legacy and must not be touched.
+
+## Build
+
+The patcher has no TrinityCore server dependencies and builds standalone:
+
+    cd src/tools/bfa_client_builder
+    g++ -std=c++11 -O2 -Wall -Wextra -Wpedantic -Werror -I . \
+        patch_main.cpp pe_image.cpp platform/filesystem_posix.cpp \
+        -lssl -lcrypto -o bfa_client_patcher
+
+    install -Dm755 bfa_client_patcher ~/.local/bin/bfa_client_patcher
+
+Inside the tree it is the `bfa_client_patcher` CMake target
+(`python3 build.py bfa-client-builder`), which also builds the inspector.
+
+## Usage
+
+    bfa_client_patcher --in <Wow.exe> --out <patched.exe> --server <addr>
+
+- `--in` is a prepared BFA 8.3.7 build 35662 executable. The patcher
+  validates the PE image and build identity before touching anything and
+  never modifies the input.
+- `--out` is the new file; it must not exist. Writes are atomic and
+  no-replace, so an existing file is refused, never overwritten.
+- `--server` is the CDN endpoint written into NGDP discovery (IPv4 or
+  hostname, optional `:port`, at most 17 characters, default port 80).
+  It lets the client resolve versions/cdns from a CDN you control.
+- `-h, --help` prints the banner and this option reference.
+
+Exit codes: `0` patched, `1` runtime failure, `2` usage error. A JSON
+manifest recording every applied operation and its evidence is written
+next to the output.
+
+Example:
+
+    bfa_client_patcher --in Wow.exe --out Wow-local.exe \
+        --server 127.0.0.1:8080
