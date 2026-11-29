@@ -2,12 +2,14 @@
 
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <iostream>
 #include <sstream>
 
 #if defined(_WIN32)
 #include <io.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -24,6 +26,39 @@ namespace bfa_cdn_downloader
                 now;
             return std::chrono::duration_cast<std::chrono::milliseconds>(
                 now - origin).count() / 1000.0;
+        }
+
+        // Tracks whether the TUI currently has the cursor hidden, so the
+        // restore path only writes to the terminal when it actually changed
+        // something.
+        std::atomic<bool> cursorHidden(false);
+
+        void writeCursorVisible()
+        {
+#if defined(_WIN32)
+            const HANDLE handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            CONSOLE_CURSOR_INFO info;
+
+            if (GetConsoleCursorInfo(handle, &info))
+            {
+                info.bVisible = TRUE;
+                SetConsoleCursorInfo(handle, &info);
+            }
+#else
+            static const char show[] = "\x1b[?25h";
+            const ssize_t written =
+                ::write(STDOUT_FILENO, show, sizeof(show) - 1);
+            (void)written;
+#endif
+        }
+
+        void onTerminationSignal(int signalNumber)
+        {
+            if (cursorHidden.load())
+                writeCursorVisible();
+
+            std::signal(signalNumber, SIG_DFL);
+            std::raise(signalNumber);
         }
 
         bool streamIsTerminal(std::ostream& out)
@@ -191,6 +226,26 @@ namespace bfa_cdn_downloader
         return static_cast<double>(remaining) / rate_;
     }
 
+    void restoreTerminalState()
+    {
+        if (cursorHidden.exchange(false))
+            writeCursorVisible();
+    }
+
+    void installTerminalRestoreHandlers()
+    {
+        std::signal(SIGINT, onTerminationSignal);
+        std::signal(SIGTERM, onTerminationSignal);
+
+#if defined(SIGHUP)
+        std::signal(SIGHUP, onTerminationSignal);
+#endif
+
+#if defined(SIGQUIT)
+        std::signal(SIGQUIT, onTerminationSignal);
+#endif
+    }
+
     ProgressReporter::ProgressReporter(
 OutputMode mode, std::ostream& out)
         : mode_(mode),
@@ -224,6 +279,7 @@ OutputMode mode, std::ostream& out)
         {
             std::lock_guard<std::mutex> lock(textMutex_);
             out_ << "\x1b[?25l\x1b[2J" << std::flush;
+            cursorHidden.store(true);
         }
 
         renderer_ = std::thread(&ProgressReporter::renderLoop, this);
@@ -244,7 +300,10 @@ OutputMode mode, std::ostream& out)
             std::lock_guard<std::mutex> lock(textMutex_);
 
             if (usingTerminal())
+            {
                 out_ << "\x1b[?25h" << std::flush;
+                cursorHidden.store(false);
+            }
 
             out_ << summaryLine(elapsed_) << std::endl;
         }

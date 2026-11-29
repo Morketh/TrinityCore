@@ -96,6 +96,8 @@ int main(int argc, char** argv)
     std::ostream& sessionLog =
         mode == OutputMode::Plain ? std::cout : nullStream;
 
+    installTerminalRestoreHandlers();
+
     ProgressReporter progress(mode, std::cout);
     progress.start();
 

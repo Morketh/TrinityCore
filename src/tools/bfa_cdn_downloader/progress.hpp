@@ -164,4 +164,13 @@ namespace bfa_cdn_downloader
 
         std::thread renderer_;
     };
+
+    // Put the terminal back into its normal state (cursor visible). Safe to
+    // call more than once and safe from a signal handler.
+    void restoreTerminalState();
+
+    // Install handlers for SIGINT, SIGTERM, SIGHUP and SIGQUIT that restore
+    // the terminal before the process dies, so an interrupted TUI run never
+    // leaves the shell without a cursor.
+    void installTerminalRestoreHandlers();
 }
