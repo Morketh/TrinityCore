@@ -1246,6 +1246,19 @@ entryOut.status = FileStatus::Downloaded;
                 error))
         {
             log << "Versions retrieval: FAILED (" << error << ")\n";
+
+            if (g_progress != nullptr)
+            {
+                if (versionsHttp.status == 404)
+                    g_progress->addError(
+                        ProgressReporter::ErrorClass::NotFound,
+                        "versions table is not on this CDN (HTTP 404)");
+                else
+                    g_progress->addError(
+                        ProgressReporter::ErrorClass::Retried,
+                        "versions retrieval failed: " + error);
+            }
+
             return false;
         }
 
@@ -1305,6 +1318,19 @@ entryOut.status = FileStatus::Downloaded;
                 error))
         {
             log << "CDNs retrieval: FAILED (" << error << ")\n";
+
+            if (g_progress != nullptr)
+            {
+                if (cdnsHttp.status == 404)
+                    g_progress->addError(
+                        ProgressReporter::ErrorClass::NotFound,
+                        "cdns table is not on this CDN (HTTP 404)");
+                else
+                    g_progress->addError(
+                        ProgressReporter::ErrorClass::Retried,
+                        "cdns retrieval failed: " + error);
+            }
+
             return false;
         }
 
@@ -2230,6 +2256,14 @@ entryOut.status = FileStatus::Downloaded;
                 entry.detail =
                     "HTTP 404 on every candidate host/path - object "
                     "purged from this CDN";
+
+                if (g_progress != nullptr)
+                {
+                    g_progress->addError(
+                        ProgressReporter::ErrorClass::NotFound,
+                        plan.logicalName + " is not on this CDN (HTTP 404)");
+                }
+
                 result.warnings.push_back(
                     plan.logicalName + " (" + plan.hash +
                     ") is not available on the CDN (purged); it is "
@@ -2433,6 +2467,14 @@ entryOut.status = FileStatus::Downloaded;
                         entry.detail =
                             "HTTP 404 on every candidate host/path "
                             "- object purged from this CDN";
+
+                        if (g_progress != nullptr)
+                        {
+                            g_progress->addError(
+                                ProgressReporter::ErrorClass::NotFound,
+                                looseNames[i] +
+                                " is not on this CDN (HTTP 404)");
+                        }
                         result.warnings.push_back(
                             looseNames[i] +
                             " is not available on the CDN "
@@ -2721,6 +2763,13 @@ entryOut.status = FileStatus::Downloaded;
                 indexEntry.detail =
                     "HTTP 404 on every candidate host/path - object "
                     "purged from this CDN";
+
+                if (g_progress != nullptr)
+                {
+                    g_progress->addError(
+                        ProgressReporter::ErrorClass::NotFound,
+                        "archive index is not on this CDN (HTTP 404)");
+                }
 
                 if (!options.allowMissing)
                     ++purgedHardFailures;

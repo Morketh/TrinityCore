@@ -1534,6 +1534,24 @@ entry.detail = "quote\" and backslash\\ test";
                 summary.find("1 failures") != std::string::npos,
             "Progress summary reports bytes, units and failures");
 
+        reporter.addError(
+            ProgressReporter::ErrorClass::NotFound,
+            "encoding is not on this CDN (HTTP 404)");
+        reporter.addError(
+            ProgressReporter::ErrorClass::Retried,
+            "fragment 0001 recovered after 2 attempts");
+
+        const std::string classified = reporter.summaryLine(10.0);
+        expect(reporter.notFoundCount() == 1 &&
+                reporter.retriedCount() == 1,
+            "Progress counts 404 and retried errors separately");
+        expect(classified.find("1 purged (404)") != std::string::npos &&
+                classified.find("1 retried") != std::string::npos,
+            "Progress summary reports the error classes");
+        expect(reporter.lastErrorText().find("recovered after 2") !=
+                std::string::npos,
+            "Progress keeps the last error diagnostic");
+
         std::ostringstream quiet;
         ProgressReporter headless(OutputMode::Headless, quiet);
         headless.logLine("should not appear");

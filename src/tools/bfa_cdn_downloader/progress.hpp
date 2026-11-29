@@ -118,6 +118,23 @@ namespace bfa_cdn_downloader
         void addUnit();
         void addFailure();
 
+        // Error classes surfaced by the TUI.
+        //   NotFound: the CDN answered 404 for an object or fragment
+        //             (purged from this CDN).
+        //   Retried:  a transfer needed more than one attempt; the detail
+        //             carries the last diagnostic seen.
+        enum class ErrorClass
+        {
+            NotFound,
+            Retried
+        };
+
+        void addError(ErrorClass errorClass, const std::string& detail);
+
+        uint64_t notFoundCount() const;
+        uint64_t retriedCount() const;
+        std::string lastErrorText() const;
+
         // Plain-mode diagnostic line. Ignored in headless and TUI mode
         // (the TUI owns the screen; use the counters for detail).
         void logLine(const std::string& line);
@@ -151,6 +168,11 @@ namespace bfa_cdn_downloader
         std::atomic<uint64_t> unitsDone_;
         std::atomic<uint64_t> unitsExpected_;
         std::atomic<uint64_t> failures_;
+        std::atomic<uint64_t> notFound_;
+        std::atomic<uint64_t> retried_;
+
+        mutable std::mutex errorMutex_;
+        std::string lastErrorText_;
 
         mutable std::mutex textMutex_;
         std::string phase_;

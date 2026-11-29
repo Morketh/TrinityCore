@@ -270,9 +270,31 @@ int main(int argc, char** argv)
 
     progress.stop();
 
+    // The TUI owned the screen until now. Print the classified failure
+    // evidence into the scrollback so a failed run is never silent.
+    if (mode == OutputMode::Tui)
+    {
+        const std::string lastError = progress.lastErrorText();
+
+        if (!lastError.empty())
+            std::cout << "Last error: " << lastError << "\n";
+
+        if (result.requiredFailure)
+            std::cout << "Session: FAILED\n";
+
+        for (size_t i = 0; i < result.unresolved.size() && i < 5; ++i)
+            std::cout << "  unresolved: " << result.unresolved[i] << "\n";
+
+        for (size_t i = 0; i < result.warnings.size() && i < 5; ++i)
+            std::cout << "  warning: " << result.warnings[i] << "\n";
+
+        if (!result.completion.empty())
+            std::cout << "Completion: " << result.completion << "\n";
+    }
+
     if (!sessionRan)
     {
-        errors << "Session: FAILED before asset stage\n";
+        std::cerr << "Session: FAILED before asset stage\n";
         return 1;
     }
 

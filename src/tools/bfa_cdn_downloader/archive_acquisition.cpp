@@ -779,6 +779,48 @@ namespace bfa_cdn_downloader
                 outcome.error = lastError;
         };
 
+        // Classify the outcome for the TUI: a recovered retry and a 404 are
+        // different operational facts and must not be reported as one count.
+        auto recordOutcome = [&](const FragmentOutcome& outcome,
+                                 const std::string& key)
+        {
+            if (progress == nullptr)
+                return;
+
+            if (outcome.complete)
+            {
+                if (outcome.attempts.size() > 1)
+                {
+                    progress->addError(
+                        ProgressReporter::ErrorClass::Retried,
+                        "fragment " + key + " recovered after " +
+                        std::to_string(outcome.attempts.size()) +
+                        " attempts");
+                }
+
+                return;
+            }
+
+            int lastStatus = 0;
+
+            if (!outcome.attempts.empty())
+                lastStatus = outcome.attempts.back().status;
+
+            if (lastStatus == 404)
+            {
+                progress->addError(
+                    ProgressReporter::ErrorClass::NotFound,
+                    "fragment " + key + " is not on this CDN (HTTP 404)");
+                return;
+            }
+
+            progress->addError(
+                ProgressReporter::ErrorClass::Retried,
+                "fragment " + key + " failed after " +
+                std::to_string(outcome.attempts.size()) +
+                " attempts: " + outcome.error);
+        };
+
         size_t workerCount = jobs;
 
         if (workerCount > selected.size())
@@ -794,6 +836,8 @@ namespace bfa_cdn_downloader
                 perFragment[i] = outcome.attempts;
                 fragmentFailed[i] = outcome.complete ? 0 : 1;
                 fragmentFailure[i] = outcome.error;
+
+                recordOutcome(outcome, selected[i].fragmentKey);
 
                 if (outcome.complete)
                 {
@@ -841,6 +885,8 @@ namespace bfa_cdn_downloader
                         fragmentFailed[index] =
                             outcome.complete ? 0 : 1;
                         fragmentFailure[index] = outcome.error;
+
+                        recordOutcome(outcome, selected[index].fragmentKey);
 
                         if (outcome.complete)
                         {

@@ -255,6 +255,8 @@ OutputMode mode, std::ostream& out)
           unitsDone_(0),
           unitsExpected_(0),
           failures_(0),
+          notFound_(0),
+          retried_(0),
           running_(false),
           elapsed_(0.0)
     {
@@ -357,6 +359,35 @@ OutputMode mode, std::ostream& out)
     void ProgressReporter::addUnit()
     {
         ++unitsDone_;
+    }
+
+    void ProgressReporter::addError(
+        ErrorClass errorClass,
+        const std::string& detail)
+    {
+        if (errorClass == ErrorClass::NotFound)
+            ++notFound_;
+        else
+            ++retried_;
+
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        lastErrorText_ = detail;
+    }
+
+    uint64_t ProgressReporter::notFoundCount() const
+    {
+        return notFound_.load();
+    }
+
+    uint64_t ProgressReporter::retriedCount() const
+    {
+        return retried_.load();
+    }
+
+    std::string ProgressReporter::lastErrorText() const
+    {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        return lastErrorText_;
     }
 
     void ProgressReporter::addFailure()
@@ -476,6 +507,23 @@ OutputMode mode, std::ostream& out)
             else
                 frame << "ETA:         " << formatDuration(eta) << "\n";
             frame << "Failures:    " << failures << "\n";
+            frame << "Errors:      404: " << notFound_.load()
+                  << "   retried: " << retried_.load() << "\n";
+
+            const std::string lastError = lastErrorText();
+
+            if (!lastError.empty())
+            {
+                std::string shortened = lastError;
+
+                if (shortened.size() > 58)
+                {
+                    shortened.erase(58);
+                    shortened += "...";
+                }
+
+                frame << "Last error:  " << shortened << "\n";
+            }
         }
 
         std::lock_guard<std::mutex> lock(textMutex_);
@@ -487,8 +535,15 @@ OutputMode mode, std::ostream& out)
         std::ostringstream line;
         line << "Summary: " << formatBytes(bytes_.load()) << " satisfied, "
              << unitsDone_.load() << " / " << unitsExpected_.load()
-             << " units, " << failures_.load() << " failures in "
-             << formatDuration(elapsedSeconds);
+             << " units, " << failures_.load() << " failures";
+
+        if (notFound_.load() != 0)
+            line << ", " << notFound_.load() << " purged (404)";
+
+        if (retried_.load() != 0)
+            line << ", " << retried_.load() << " retried";
+
+        line << " in " << formatDuration(elapsedSeconds);
 
         return line.str();
     }
