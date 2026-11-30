@@ -1180,7 +1180,13 @@ void AuctionHouseObject::BuildListBuckets(WorldPackets::AuctionHouse::AuctionLis
     if (filters.HasFlag(AuctionHouseFilterMask::UncollectedOnly))
     {
         knownAppearanceIds = player->GetSession()->GetCollectionMgr()->GetAppearanceIds();
-        knownPetSpecies.init_from_block_range(knownPetBits, knownPetBits + knownPetBitsCount);
+        // dynamic_bitset::init_from_block_range is private since boost 1.92; build the
+        // same bit layout explicitly (block b, bit i -> position b * 8 + i).
+        knownPetSpecies.resize(knownPetBitsCount * 8);
+        for (std::size_t block = 0; block < knownPetBitsCount; ++block)
+            for (unsigned bit = 0; bit < 8; ++bit)
+                if (knownPetBits[block] & (1u << bit))
+                    knownPetSpecies.set(block * 8 + bit);
         if (knownPetSpecies.size() < sBattlePetSpeciesStore.GetNumRows())
             knownPetSpecies.resize(sBattlePetSpeciesStore.GetNumRows());
     }

@@ -518,7 +518,14 @@ void CollectionMgr::LoadAccountItemAppearances(PreparedQueryResult knownAppearan
 
         } while (knownAppearances->NextRow());
 
-        _appearances->init_from_block_range(blocks.begin(), blocks.end());
+        // dynamic_bitset::init_from_block_range is private since boost 1.92; build the
+        // same layout explicitly (block b, bit i -> position b * 32 + i for uint32 blocks).
+        _appearances->clear();
+        _appearances->resize(blocks.size() * 32);
+        for (std::size_t block = 0; block < blocks.size(); ++block)
+            for (unsigned bit = 0; bit < 32; ++bit)
+                if (blocks[block] & (1u << bit))
+                    _appearances->set(block * 32 + bit);
     }
 
     if (favoriteAppearances)
