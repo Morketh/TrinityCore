@@ -26,6 +26,7 @@
 #include "wdtfile.h"
 #include "wmo.h"
 #include <CascLib.h>
+#include <boost/filesystem/directory.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <fstream>
 #include <iostream>

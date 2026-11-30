@@ -16,5 +16,5 @@ if(TOOLS_EXTRACTORS)
   add_subdirectory(mmaps_generator)
 endif()
 
-add_subdirectory(bfa_client_builder)
-add_subdirectory(bfa_cdn_downloader)
+add_subdirectory(client_patcher)
+add_subdirectory(cdn_downloader)
