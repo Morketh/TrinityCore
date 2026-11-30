@@ -44,7 +44,28 @@ else()
   set(BOOST_REQUIRED_VERSION 1.58)
 endif()
 
-find_package(Boost ${BOOST_REQUIRED_VERSION} REQUIRED system filesystem thread program_options iostreams regex)
+# Modular boost ships per-component cmake packages, and cmake 4.x no longer
+# provides FindBoost's module mode. Some distributions also ship the iostreams
+# runtime library without a cmake package, so fall back to the library file.
+find_package(Boost ${BOOST_REQUIRED_VERSION} REQUIRED
+  COMPONENTS system filesystem thread program_options regex
+  CONFIG)
+
+find_package(Boost ${BOOST_REQUIRED_VERSION} QUIET COMPONENTS iostreams CONFIG)
+if(NOT TARGET Boost::iostreams)
+  file(GLOB _boost_iostreams_candidates
+    /usr/lib/*/libboost_iostreams.so
+    /usr/lib/*/libboost_iostreams.so.*)
+  list(LENGTH _boost_iostreams_candidates _boost_iostreams_count)
+  if(_boost_iostreams_count GREATER 0)
+    list(GET _boost_iostreams_candidates 0 _boost_iostreams_library)
+    add_library(Boost::iostreams UNKNOWN IMPORTED)
+    set_target_properties(Boost::iostreams PROPERTIES
+      IMPORTED_LOCATION "${_boost_iostreams_library}")
+  else()
+    message(FATAL_ERROR "boost_iostreams not found: install the boost iostreams development package")
+  endif()
+endif()
 
 # Find if Boost was compiled in C++03 mode because it requires -DBOOST_NO_CXX11_SCOPED_ENUMS
 
@@ -64,7 +85,12 @@ add_library(boost INTERFACE)
 
 target_link_libraries(boost
   INTERFACE
-    ${Boost_LIBRARIES})
+    Boost::system
+    Boost::filesystem
+    Boost::thread
+    Boost::program_options
+    Boost::regex
+    Boost::iostreams)
 
 target_include_directories(boost
   INTERFACE
@@ -80,7 +106,8 @@ target_compile_definitions(boost
     -DBOOST_OPTIONAL_USE_OLD_DEFINITION_OF_NONE
     -DBOOST_SERIALIZATION_NO_LIB
     -DBOOST_CONFIG_SUPPRESS_OUTDATED_MESSAGE
-    -DBOOST_ASIO_NO_DEPRECATED
+    # DeadlineTimer derives from basic_deadline_timer, which is a deprecated asio
+    # API; defining BOOST_ASIO_NO_DEPRECATED removes the declaration entirely.
     -DBOOST_BIND_NO_PLACEHOLDERS)
 
 if (NOT boost_filesystem_copy_links_without_NO_SCOPED_ENUM)
